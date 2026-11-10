@@ -18,6 +18,7 @@ import io.rebble.libpebblecommon.voice.TranscriptionWord
 import io.rebble.libpebblecommon.voice.boundedForProtocol
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -27,6 +28,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
@@ -90,6 +92,7 @@ internal class VoiceSessionCoordinator(
     private val watchAppCaptures: WatchAppCaptures? = null,
     private val linkPace: StateFlow<LinkPace> = MutableStateFlow(LinkPace.Unknown),
     private val requestFastLink: () -> Unit = {},
+    private val languageUpdates: Flow<VoiceService.LanguageUpdate> = emptyFlow(),
 ) {
     companion object {
         private val logger = Logger.withTag("VoiceSession")
@@ -154,6 +157,12 @@ internal class VoiceSessionCoordinator(
             onSessionEnded(request, result)
         }
 
+        // Gravel: the watch can change the language while recording. This collector starts before the
+        // setup reply, which is what lets the watch record, so no change can come before it.
+        val language = MutableStateFlow(request.language)
+        val languageWatch = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            languageUpdates.collect { if (it.sessionId == request.sessionId) language.value = it.language }
+        }
         try {
             // The collector and the decode are children of this session's job,
             // so a superseding session cancels both with it.
@@ -179,7 +188,9 @@ internal class VoiceSessionCoordinator(
                         if (captures != null) {
                             captures.capture(encoderInfo, frames.receiveAsFlow()).asAnswer()
                         } else {
-                            provider.transcribe(encoderInfo, frames.receiveAsFlow(), isNotificationReply(request))
+                            provider.transcribe(encoderInfo, frames.receiveAsFlow(), isNotificationReply(request)) {
+                                language.value
+                            }
                         }
                     } catch (e: CancellationException) {
                         throw e
@@ -223,6 +234,8 @@ internal class VoiceSessionCoordinator(
                 end(TranscriptionResult.Failed)
             }
             throw e
+        } finally {
+            languageWatch.cancel()
         }
     }
 

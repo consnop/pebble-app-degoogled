@@ -9,6 +9,19 @@ interface TranscriptionProvider {
         audioFrames: Flow<UByteArray>,
         isNotificationReply: Boolean
     ): TranscriptionResult
+
+    /**
+     * Gravel: [transcribe] in the language the watch picked, when it sent one. [spokenLanguage] is an
+     * ISO 639-1 code or null; it can change while the recording is open, so read it only once
+     * [audioFrames] has ended.
+     */
+    suspend fun transcribe(
+        encoderInfo: VoiceEncoderInfo,
+        audioFrames: Flow<UByteArray>,
+        isNotificationReply: Boolean,
+        spokenLanguage: () -> String?,
+    ): TranscriptionResult = transcribe(encoderInfo, audioFrames, isNotificationReply)
+
     suspend fun canServeSession(): Boolean
 }
 
