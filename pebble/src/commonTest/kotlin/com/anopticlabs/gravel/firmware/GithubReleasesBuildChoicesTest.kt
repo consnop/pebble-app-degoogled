@@ -20,7 +20,6 @@ import io.rebble.libpebblecommon.metadata.WatchHardwarePlatform.CORE_ASTERIX
 import io.rebble.libpebblecommon.metadata.WatchHardwarePlatform.CORE_GETAFIX_DVT
 import io.rebble.libpebblecommon.metadata.WatchHardwarePlatform.CORE_GETAFIX_EVT
 import io.rebble.libpebblecommon.metadata.WatchHardwarePlatform.CORE_OBELIX_DVT
-import io.rebble.libpebblecommon.metadata.WatchHardwarePlatform.CORE_OBELIX_PVT
 import kotlinx.coroutines.test.runTest
 import kotlinx.io.IOException
 import kotlin.test.Test
@@ -248,7 +247,8 @@ class GithubReleasesBuildChoicesTest {
         val offer = assertIs<FirmwareUpdateCheckResult.FoundUpdate>(
             github(page = page).checker(expectations).getLatestFirmware(testWatchInfo(CORE_ASTERIX, "v4.36.0")),
         )
-        for (platform in listOf(CORE_OBELIX_PVT, CORE_OBELIX_DVT, CORE_GETAFIX_EVT, CORE_GETAFIX_DVT)) {
+        // obelix_pvt is left out: the fork's patched feed serves it (GithubReleasesPatchedTest).
+        for (platform in listOf(CORE_OBELIX_DVT, CORE_GETAFIX_EVT, CORE_GETAFIX_DVT)) {
             assertEquals(5, choices(github(page = page), "v4.36.0", platform, expectations = expectations).shown().size)
         }
         assertNotNull(expectations.lookup(offer.url))

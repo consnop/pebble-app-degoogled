@@ -1,5 +1,6 @@
 package coredevices.pebble.firmware
 
+import com.anopticlabs.gravel.firmware.FirmwareBuildChoicesResult
 import com.anopticlabs.gravel.firmware.PebbleOsChangelogListSource
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
@@ -17,6 +18,7 @@ import kotlinx.serialization.json.Json
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertTrue
 
 /**
  * Pins the fork's patched-firmware feed: consnop/PebbleOS attaches `firmware-feed.json` to each
@@ -144,6 +146,31 @@ class GithubReleasesPatchedTest {
         val feed = Feed(feed("v4.45.0-consnop-bbbbbbbb"))
         feed.checker.getLatestPatchedFirmware(testWatchInfo(CORE_OBELIX_PVT, "v4.45.0"))
         assertEquals(listOf(FEED_URL), feed.requests.map { it.url.toString() })
+    }
+
+    @Test
+    fun thePickerOffersOnlyThePatchedBuild() = runTest {
+        val feed = Feed(feed("v4.46.0-consnop-cccccccc"))
+        val choices = assertIs<FirmwareBuildChoicesResult.Success>(
+            feed.checker.getBuildChoices(testWatchInfo(CORE_OBELIX_PVT, "v4.45.0")),
+        )
+        val choice = choices.builds.single()
+        assertTrue(choice.isRecommended, "the only build must be preselected")
+        assertTrue(choice.update.url.endsWith("/v4.46.0-consnop-cccccccc/normal_${board}_v4.46.0-consnop-cccccccc.pbz"))
+        assertEquals(listOf(FEED_URL), feed.requests.map { it.url.toString() }, "the picker must not ask the REST API")
+    }
+
+    @Test
+    fun thePickerShowsNothingNewerAndFeedFailures() = runTest {
+        assertEquals(
+            emptyList(),
+            assertIs<FirmwareBuildChoicesResult.Success>(
+                Feed(feed("v4.45.0-consnop-bbbbbbbb")).checker.getBuildChoices(testWatchInfo(CORE_OBELIX_PVT, "v4.45.0-consnop-bbbbbbbb")),
+            ).builds,
+        )
+        assertIs<FirmwareBuildChoicesResult.Failed>(
+            Feed("Not Found", HttpStatusCode.NotFound).checker.getBuildChoices(testWatchInfo(CORE_OBELIX_PVT, "v4.45.0")),
+        )
     }
 
     private companion object {
