@@ -51,15 +51,24 @@ class STTRouter(
         }
     }
 
-    @OptIn(ExperimentalUnsignedTypes::class)
     override suspend fun transcribe(
         encoderInfo: VoiceEncoderInfo,
         audioFrames: Flow<UByteArray>,
         isNotificationReply: Boolean
+    ): TranscriptionResult = transcribe(encoderInfo, audioFrames, isNotificationReply) { null }
+
+    // Gravel: the watch's language reaches the hybrid path only; Rebble's ASR and the local
+    // fallback below keep their own language handling.
+    @OptIn(ExperimentalUnsignedTypes::class)
+    override suspend fun transcribe(
+        encoderInfo: VoiceEncoderInfo,
+        audioFrames: Flow<UByteArray>,
+        isNotificationReply: Boolean,
+        spokenLanguage: () -> String?,
     ): TranscriptionResult {
         val mode = coreConfigFlow.value.sttConfig.mode
         if (mode !in rebbleModes) {
-            return hybrid.transcribe(encoderInfo, audioFrames, isNotificationReply)
+            return hybrid.transcribe(encoderInfo, audioFrames, isNotificationReply, spokenLanguage)
         }
 
         require(encoderInfo is VoiceEncoderInfo.Speex) {

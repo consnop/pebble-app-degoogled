@@ -2,6 +2,7 @@ package io.rebble.libpebblecommon.services
 
 import io.rebble.libpebblecommon.connection.PebbleProtocolHandler
 import io.rebble.libpebblecommon.packets.OutgoingVoicePacket
+import io.rebble.libpebblecommon.packets.SessionLanguageCommand
 import io.rebble.libpebblecommon.packets.SessionSetupCommand
 import io.rebble.libpebblecommon.packets.SessionType
 import io.rebble.libpebblecommon.packets.VoiceAttribute
@@ -10,6 +11,7 @@ import io.rebble.libpebblecommon.util.DataBuffer
 import io.rebble.libpebblecommon.voice.VoiceEncoderInfo
 import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapNotNull
 import kotlin.uuid.Uuid
 
 class VoiceService(private val protocolHandler: PebbleProtocolHandler) : ProtocolService {
@@ -34,8 +36,16 @@ class VoiceService(private val protocolHandler: PebbleProtocolHandler) : Protoco
                 sessionType = SessionType.entries.first {
                         type -> type.value == it.sessionType.get()
                 },
-                encoderInfo = VoiceEncoderInfo.fromProtocol(it.attributes)
+                encoderInfo = VoiceEncoderInfo.fromProtocol(it.attributes),
+                language = languageOf(it.attributes),
             )
+        }
+
+    /** Gravel: language changes the patched firmware sends while a session's recording is open. */
+    val languageUpdates = protocolHandler.inboundMessages
+        .filterIsInstance<SessionLanguageCommand>()
+        .mapNotNull { command ->
+            languageOf(command.attributes)?.let { LanguageUpdate(command.sessionId.get().toInt(), it) }
         }
 
     suspend fun send(packet: OutgoingVoicePacket) {
@@ -47,5 +57,19 @@ class VoiceService(private val protocolHandler: PebbleProtocolHandler) : Protoco
         val sessionId: Int,
         val sessionType: SessionType,
         val encoderInfo: VoiceEncoderInfo?,
+        /** Gravel: the language picked on the watch, an ISO 639-1 code; null lets the recognizer detect it. */
+        val language: String? = null,
     )
+
+    data class LanguageUpdate(val sessionId: Int, val language: String)
+
+    companion object {
+        /** The language attribute's code, or null when absent or not two ASCII letters. */
+        internal fun languageOf(attributes: List<VoiceAttribute>): String? {
+            val data = attributes.firstOrNull { it.id.get() == VoiceAttributeType.Language.value }
+                ?.content?.get() ?: return null
+            if (data.size != 2 || !data.all { it.toInt().toChar().isLetter() && it < 0x80u }) return null
+            return data.joinToString("") { it.toInt().toChar().lowercase() }
+        }
+    }
 }

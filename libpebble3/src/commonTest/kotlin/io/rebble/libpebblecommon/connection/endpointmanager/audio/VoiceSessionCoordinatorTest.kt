@@ -75,14 +75,28 @@ class VoiceSessionCoordinatorTest {
         /** Thrown by the provider once it has read the recording, when set. */
         var failure: Exception? = null
 
+        /** Language changes the watch sends during a recording, fed by the test. */
+        val languageUpdates = MutableSharedFlow<VoiceService.LanguageUpdate>()
+
+        /** The language each provider call read once its recording had ended. */
+        val languages = mutableListOf<String?>()
+
         private val provider = object : TranscriptionProvider {
             override suspend fun canServeSession(): Boolean = serve.also { serveChecks++ }
             override suspend fun transcribe(
                 encoderInfo: VoiceEncoderInfo,
                 audioFrames: Flow<UByteArray>,
                 isNotificationReply: Boolean,
+            ): TranscriptionResult = transcribe(encoderInfo, audioFrames, isNotificationReply) { null }
+
+            override suspend fun transcribe(
+                encoderInfo: VoiceEncoderInfo,
+                audioFrames: Flow<UByteArray>,
+                isNotificationReply: Boolean,
+                spokenLanguage: () -> String?,
             ): TranscriptionResult {
                 val received = audioFrames.toList()
+                languages += spokenLanguage()
                 failure?.let { throw it }
                 val deferred = CompletableDeferred<TranscriptionResult>()
                 calls += received.size to deferred
@@ -121,6 +135,7 @@ class VoiceSessionCoordinatorTest {
             watchAppCaptures = captureHandler,
             linkPace = pace,
             requestFastLink = { fastLinkRequests++ },
+            languageUpdates = languageUpdates,
         )
 
         private fun describe(result: TranscriptionResult) = when (result) {
@@ -145,14 +160,69 @@ class VoiceSessionCoordinatorTest {
         fun collectors(id: UShort) = sharedFor(id).subscriptionCount.value
     }
 
-    private fun request(id: Int, app: Uuid = appA, encoderInfo: VoiceEncoderInfo? = speex) =
-        VoiceService.SessionSetupRequest(appUuid = app, sessionId = id, sessionType = SessionType.Dictation, encoderInfo = encoderInfo)
+    private fun request(id: Int, app: Uuid = appA, encoderInfo: VoiceEncoderInfo? = speex, language: String? = null) =
+        VoiceService.SessionSetupRequest(
+            appUuid = app, sessionId = id, sessionType = SessionType.Dictation, encoderInfo = encoderInfo, language = language,
+        )
 
     private fun TestScope.harness(): Harness {
         val h = Harness(this)
         backgroundScope.launch { h.coordinator.run() }
         runCurrent()
         return h
+    }
+
+    @Test
+    fun theProviderGetsTheSetupLanguage() = runTest {
+        val h = harness()
+        h.setupRequests.emit(request(1, language = "sk"))
+        runCurrent()
+        h.frame(1u); h.endRecording(1u)
+        runCurrent()
+        assertEquals(listOf<String?>("sk"), h.languages)
+    }
+
+    @Test
+    fun aChangeDuringTheRecordingWinsAndOtherSessionsChangesDont() = runTest {
+        val h = harness()
+        h.setupRequests.emit(request(1, language = "en"))
+        runCurrent()
+        h.frame(1u)
+        h.languageUpdates.emit(VoiceService.LanguageUpdate(sessionId = 1, language = "de"))
+        h.languageUpdates.emit(VoiceService.LanguageUpdate(sessionId = 2, language = "sk"))
+        runCurrent()
+        h.endRecording(1u)
+        runCurrent()
+        assertEquals(listOf<String?>("de"), h.languages)
+    }
+
+    @Test
+    fun withoutALanguageTheProviderDetectsIt() = runTest {
+        val h = harness()
+        h.setupRequests.emit(request(1))
+        runCurrent()
+        h.endRecording(1u)
+        runCurrent()
+        assertEquals(listOf<String?>(null), h.languages)
+    }
+
+    @Test
+    fun aSessionsLanguageDoesNotCarryIntoTheNext() = runTest {
+        val h = harness()
+        h.setupRequests.emit(request(1, language = "en"))
+        runCurrent()
+        h.languageUpdates.emit(VoiceService.LanguageUpdate(sessionId = 1, language = "de"))
+        h.endRecording(1u)
+        runCurrent()
+        h.calls.single().second.complete(TranscriptionResult.Success(words))
+        runCurrent()
+        assertEquals(0, h.languageUpdates.subscriptionCount.value, "an ended session stops listening")
+
+        h.setupRequests.emit(request(2, language = "sk"))
+        runCurrent()
+        h.endRecording(2u)
+        runCurrent()
+        assertEquals(listOf<String?>("de", "sk"), h.languages)
     }
 
     @Test

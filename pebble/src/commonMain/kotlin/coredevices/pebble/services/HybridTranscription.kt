@@ -64,11 +64,18 @@ class HybridTranscription(
         return service.isAvailable()
     }
 
-    @OptIn(ExperimentalUnsignedTypes::class)
     override suspend fun transcribe(
         encoderInfo: VoiceEncoderInfo,
         audioFrames: Flow<UByteArray>,
         isNotificationReply: Boolean
+    ): TranscriptionResult = transcribe(encoderInfo, audioFrames, isNotificationReply) { null }
+
+    @OptIn(ExperimentalUnsignedTypes::class)
+    override suspend fun transcribe(
+        encoderInfo: VoiceEncoderInfo,
+        audioFrames: Flow<UByteArray>,
+        isNotificationReply: Boolean,
+        spokenLanguage: () -> String?,
     ): TranscriptionResult {
         require(encoderInfo is VoiceEncoderInfo.Speex) {
             "Local transcription only supports Speex encoding, got ${encoderInfo::class.simpleName}"
@@ -142,7 +149,10 @@ class HybridTranscription(
                             bytesRead += bytesToRead
                         }
                     }.flowOn(Dispatchers.IO),
-                    language = STTLanguage.fromCodeOrAutomatic(coreConfigFlow.value.sttConfig.spokenLanguage),
+                    // Gravel: the watch's pick, read now that the recording has ended, wins over the setting.
+                    language = STTLanguage.fromCodeOrAutomatic(
+                        spokenLanguage() ?: coreConfigFlow.value.sttConfig.spokenLanguage,
+                    ),
                     contentContext = if (isNotificationReply) "Reply to Instant Message" else null,
                     dictionaryContext = recentContacts,
                     sampleRate = WATCH_SPEEX_SAMPLE_RATE,

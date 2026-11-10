@@ -27,6 +27,9 @@ sealed class OutgoingVoicePacket(command: VoiceCommand) :
 enum class VoiceCommand(val value: UByte) {
     SessionSetup(0x01u),
     DictationResult(0x02u),
+
+    /** Gravel: consnop's patched firmware, the spoken language changed during a session. */
+    SessionLanguage(0x40u),
 }
 
 class Word(confidence: UByte = 0u, data: String = "") : StructMappable() {
@@ -51,6 +54,9 @@ enum class VoiceAttributeType(val value: UByte) {
     SpeexEncoderInfo(0x01u),
     Transcription(0x02u),
     AppUuid(0x03u),
+
+    /** Gravel: consnop's patched firmware, the spoken language as a two-letter ISO 639-1 code. */
+    Language(0x40u),
 }
 
 open class VoiceAttribute(id: UByte = 0u, content: StructMappable? = null) : StructMappable() {
@@ -101,6 +107,21 @@ class SessionSetupCommand : IncomingVoicePacket() {
     }
 }
 
+/**
+ * Gravel: consnop's patched firmware sends this when the language picked on the dictation screen
+ * changes while the session's recording is open. Little endian.
+ */
+class SessionLanguageCommand : IncomingVoicePacket() {
+    val sessionId = SUShort(m, endianness = Endian.Little)
+    val attributeCount = SUByte(m)
+    val attributes = SFixedList(m, 0) {
+        VoiceAttribute()
+    }
+    init {
+        attributes.linkWithCount(attributeCount)
+    }
+}
+
 enum class SessionType(val value: UByte) {
     Dictation(0x01u),
     Command(0x02u),
@@ -131,5 +152,8 @@ class DictationResult(sessionId: UShort, result: Result, attributes: List<Struct
 fun voicePacketsRegister() {
     PacketRegistry.register(ProtocolEndpoint.VOICE_CONTROL, VoiceCommand.SessionSetup.value) {
         SessionSetupCommand()
+    }
+    PacketRegistry.register(ProtocolEndpoint.VOICE_CONTROL, VoiceCommand.SessionLanguage.value) {
+        SessionLanguageCommand()
     }
 }

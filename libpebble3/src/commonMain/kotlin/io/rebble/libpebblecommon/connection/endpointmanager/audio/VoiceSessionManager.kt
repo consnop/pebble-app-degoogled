@@ -123,6 +123,7 @@ class VoiceSessionManager(
         watchAppCaptures = watchAppCaptures.captures,
         linkPace = linkPace.pace,
         requestFastLink = linkPace::requestFast,
+        languageUpdates = voiceService.languageUpdates,
         onSessionStarted = { request ->
             _currentSession.value = CurrentSession(request, CompletableDeferred())
         },
