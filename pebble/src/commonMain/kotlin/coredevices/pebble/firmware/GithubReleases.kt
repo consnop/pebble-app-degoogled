@@ -13,6 +13,7 @@ import io.ktor.client.call.body
 import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.parameter
+import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.isSuccess
 import io.ktor.serialization.ContentConvertException
@@ -21,7 +22,9 @@ import io.rebble.libpebblecommon.services.FirmwareVersion
 import io.rebble.libpebblecommon.services.WatchInfo
 import kotlinx.io.IOException
 import kotlinx.serialization.SerialName
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 import kotlin.time.Instant
 
 /**
@@ -145,13 +148,17 @@ class GithubReleases(
 
     /**
      * Fork (consnop): the newest patched build released by consnop/PebbleOS, for the boards in
-     * [PATCHED_REVISIONS]. Its tags are `<upstream tag>-consnop-<patch id>`, which
-     * [ReleaseTagVersion] compares equal to the upstream tag, so besides a higher version this also
-     * offers a different build of the running version (stock, or older patches). Only the newest
-     * release is ever offered, so an older build of the running version never comes back.
+     * [PATCHED_REVISIONS], read from the `firmware-feed.json` its pipeline attaches to each release.
+     * The feed is fetched through `releases/latest/download/`, which GitHub's per-IP REST quota does
+     * not count; that quota is easily spent by others behind a carrier NAT or public Wi-Fi.
+     *
+     * Its tags are `<upstream tag>-consnop-<patch id>`, which [ReleaseTagVersion] compares equal to
+     * the upstream tag, so besides a higher version this also offers a different build of the running
+     * version (stock, or older patches). Only the latest release is ever offered, so an older build of
+     * the running version never comes back.
      */
     suspend fun getLatestPatchedFirmware(watch: WatchInfo): FirmwareUpdateCheckResult {
-        val page = when (val fetched = fetch<List<GithubReleaseDto>>(PATCHED_RELEASES_URL, perPage = PAGE_SIZE)) {
+        val feed = when (val fetched = fetchPatchedFeed()) {
             is Fetched.Success -> fetched.value
             Fetched.NotFound -> return FirmwareUpdateCheckResult.UpdateCheckFailed(GENERIC_FAILURE)
             is Fetched.Failure -> return FirmwareUpdateCheckResult.UpdateCheckFailed(fetched.message)
@@ -163,16 +170,51 @@ class GithubReleases(
                 return FirmwareUpdateCheckResult.UpdateCheckFailed(GENERIC_FAILURE)
             }
         }
-        val newest = page.mapNotNull { release ->
-            val version = ReleaseTagVersion.from(release.tagName) ?: return@mapNotNull null
-            release.verifiedBuildFor(watch.platform.revision)?.let { version to it }
-        }.maxWithOrNull(compareBy<Pair<ReleaseTagVersion, VerifiedBuild>>({ it.first }, { it.second.publishedAt }))
-            ?: return FirmwareUpdateCheckResult.FoundNoUpdate
-        val (version, build) = newest
+        val build = feed.verifiedBuildFor(watch.platform.revision) ?: return FirmwareUpdateCheckResult.FoundNoUpdate
+        val version = ReleaseTagVersion.from(build.tag) ?: return FirmwareUpdateCheckResult.FoundNoUpdate
         val offer = running == null || version > running ||
             (version.compareTo(running) == 0 && build.tag != runningTag)
         if (!offer) return FirmwareUpdateCheckResult.FoundNoUpdate
         return foundUpdateFor(build) ?: FirmwareUpdateCheckResult.UpdateCheckFailed(GENERIC_FAILURE)
+    }
+
+    // Release downloads are served as application/octet-stream, so the body is decoded here rather
+    // than by the client's content negotiation.
+    private suspend fun fetchPatchedFeed(): Fetched<PatchedFeedDto> {
+        val response = try {
+            httpClient.get(PATCHED_FEED_URL)
+        } catch (e: IOException) {
+            logger.w(e) { "Network error fetching $PATCHED_FEED_URL" }
+            return Fetched.Failure(GENERIC_FAILURE)
+        }
+        if (response.status == HttpStatusCode.NotFound) return Fetched.NotFound
+        if (!response.status.isSuccess()) {
+            logger.w { "Patched firmware feed fetch failed: ${response.status}" }
+            return Fetched.Failure(GENERIC_FAILURE)
+        }
+        return try {
+            Fetched.Success(patchedFeedJson.decodeFromString<PatchedFeedDto>(response.bodyAsText()))
+        } catch (e: SerializationException) {
+            logger.w(e) { "Malformed patched firmware feed" }
+            Fetched.Failure(GENERIC_FAILURE)
+        } catch (e: IllegalArgumentException) {
+            logger.w(e) { "Malformed patched firmware feed" }
+            Fetched.Failure(GENERIC_FAILURE)
+        }
+    }
+
+    /**
+     * Null unless the feed is a known version and lists a verifiable build for [revision]. The download
+     * URL is built here from the tag and the expected asset name, never taken from the feed.
+     */
+    private fun PatchedFeedDto.verifiedBuildFor(revision: String): VerifiedBuild? {
+        if (version != PATCHED_FEED_VERSION || !PATCHED_TAG.matches(tag)) return null
+        val build = builds[revision] ?: return null
+        val name = "normal_${revision}_${tag}.pbz"
+        if (build.name != name || build.size <= 0) return null
+        val digestHex = normalizeSha256Hex(build.sha256) ?: return null
+        val published = runCatching { Instant.parse(publishedAt) }.getOrNull() ?: return null
+        return VerifiedBuild(tag, published, "$PATCHED_DOWNLOAD_BASE/$tag/$name", build.size, digestHex)
     }
 
     /**
@@ -316,7 +358,12 @@ class GithubReleases(
         private const val RELEASES_URL = "https://api.github.com/repos/coredevices/PebbleOS/releases"
 
         // Fork (consnop): patched firmware, built by that repo's pipeline branch for these boards only.
-        private const val PATCHED_RELEASES_URL = "https://api.github.com/repos/consnop/PebbleOS/releases"
+        private const val PATCHED_DOWNLOAD_BASE = "https://github.com/consnop/PebbleOS/releases/download"
+        private const val PATCHED_FEED_URL = "https://github.com/consnop/PebbleOS/releases/latest/download/firmware-feed.json"
+        private const val PATCHED_FEED_VERSION = 1
+        // The tag becomes part of the download URL.
+        private val PATCHED_TAG = Regex("v[0-9A-Za-z.-]+-consnop-[0-9a-f]{8}")
+        private val patchedFeedJson = Json { ignoreUnknownKeys = true }
         internal val PATCHED_REVISIONS = setOf("obelix_pvt")
 
         // The first page of GitHub's release list, both tag lines mixed.
@@ -347,4 +394,21 @@ data class GithubReleaseAssetDto(
     val browserDownloadUrl: String,
     val digest: String? = null,
     val size: Long = 0,
+)
+
+/** Fork (consnop): `firmware-feed.json`, written by consnop/PebbleOS's pipeline for each release. */
+@Serializable
+internal data class PatchedFeedDto(
+    val version: Int,
+    val tag: String,
+    @SerialName("published_at")
+    val publishedAt: String,
+    val builds: Map<String, PatchedFeedBuildDto>,
+)
+
+@Serializable
+internal data class PatchedFeedBuildDto(
+    val name: String,
+    val size: Long,
+    val sha256: String,
 )
