@@ -438,26 +438,6 @@ one of the types that `VerifyApkContents` lists, three Java UDP socket
 types and `DatagramPacket`, which opens no socket; an app bundle build does
 not run that check.
 
-## The Dev Connection switch closes the app with the LAN setting on
-
-**Status: deferred; to be fixed on its own branch.**
-
-Where the UDP filter is installed, turning on Dev Connection in a watch's
-menu while "Use LAN developer connection" (Settings > Connectivity) is on
-closes Gravel. The menu lists the phone's network interfaces to show its
-addresses, and `NetworkInterface.getNetworkInterfaces()` returned null in
-Gravel's process, which the menu does not handle. By the platform's source
-that is the filter's effect: Android looks up each interface's index
-through an IPv4 datagram socket, which the filter refuses, and leaves out
-an interface it gets no index for (`android17-release`: bionic
-`libc/bionic/net_if.cpp`, `if_nametoindex`; libcore
-`ojluni/src/main/java/java/net/NetworkInterface.java`, `getAll` and
-`getNetworkInterfaces`). Seen once, on a Pixel running GrapheneOS (Android
-17) with a development build and the filter installed. Not tried: a
-released build (0.3.1 and 0.3.3 have the same menu code and install the
-filter), and a build or phone without the filter. This entry leaves the
-file when the fix lands.
-
 ## The UDP filter starts with the app process, not before it
 
 **Status: accepted.**

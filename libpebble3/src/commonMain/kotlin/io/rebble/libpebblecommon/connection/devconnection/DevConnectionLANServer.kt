@@ -51,6 +51,7 @@ import kotlinx.io.files.SystemFileSystem
 class DevConnectionServer(libPebble: LibPebble): DevConnectionTransport(libPebble) {
     companion object {
         const val PORT = 9000
+        const val LISTEN_HOST = "127.0.0.1"
         private val logger = Logger.withTag("DevConnectionServer")
     }
     private var server: EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>? = null
@@ -140,7 +141,9 @@ class DevConnectionServer(libPebble: LibPebble): DevConnectionTransport(libPebbl
         // duplicate server that fails to bind. Start once and suspend until stop()/cancellation.
         val newServer = embeddedServer(CIO, rootConfig) {
             connectors.add(EngineConnectorBuilder().apply {
-                host = "0.0.0.0"
+                // Gravel: loopback only, because the server has no authentication. A computer
+                // reaches it through adb (USB or wireless debugging): `adb forward tcp:9000 tcp:9000`.
+                host = LISTEN_HOST
                 port = PORT
             })
             connectionGroupSize = 1
@@ -149,7 +152,7 @@ class DevConnectionServer(libPebble: LibPebble): DevConnectionTransport(libPebbl
         }
         server = newServer
         newServer.start()
-        logger.i { "Dev connection server listening on port $PORT" }
+        logger.i { "Dev connection server listening on $LISTEN_HOST:$PORT" }
         awaitCancellation()
     }
 

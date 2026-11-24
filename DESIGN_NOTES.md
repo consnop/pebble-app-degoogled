@@ -21,12 +21,16 @@ The same idea applies to the manifest. Upstream declares four adb-driven
 QA receivers (settings write, dev connection server, QEMU watch attach,
 firmware sideload; all gated on `android.permission.DUMP`, which only
 the system, privileged apps, and the adb shell can hold) for every build
-type. Gravel keeps them out of release with
+type. Gravel keeps three of them out of release with
 `androidApp/src/release/AndroidManifest.xml`, a release-only overlay
-whose `tools:node="remove"` entries drop the four elements from the
-merged manifest; upstream's declarations and classes stay verbatim,
-debug builds keep the receivers for driving an emulator from adb, and
-the release exported-component allowlist is unchanged. Gravel adds two
+whose `tools:node="remove"` entries drop those elements from the
+merged manifest; upstream's declarations and classes stay verbatim and
+debug builds keep all four for driving an emulator from adb. The dev
+connection receiver ships in release and is on the exported-component
+allowlist: Gravel's dev connection server listens on 127.0.0.1 only, so
+adb (USB or wireless debugging, both of which authenticate the computer)
+is the way a computer starts it and reaches it
+(`adb forward tcp:9000 tcp:9000`). Gravel adds two
 receivers of the same kind, declared only in the debug overlay
 `androidApp/src/debug/AndroidManifest.xml` and gated on the same
 permission: `SttDebugReceiver` sets the four dictation debug hooks and the
