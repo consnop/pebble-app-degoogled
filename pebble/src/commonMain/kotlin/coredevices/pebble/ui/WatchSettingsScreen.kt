@@ -1857,8 +1857,8 @@ fun rememberSettingsItemsState(navBarNav: NavBarNav?, snackbarDisplay: SnackbarD
                     show = { true }
                 ) },
                 basicSettingsToggleItem(
-                    title = "Use LAN developer connection",
-                    description = "Allow connecting to developer connection over LAN, this is not secure and should only be used on trusted networks",
+                    title = "Use local developer connection",
+                    description = "Serve the developer connection on this phone only (127.0.0.1:9000), for a computer connected over adb (USB or wireless debugging). Nothing on the network can reach it",
                     topLevelType = TopLevelType.Phone,
                     section = Section.Connectivity,
                     checked = libPebbleConfig.watchConfig.lanDevConnection,

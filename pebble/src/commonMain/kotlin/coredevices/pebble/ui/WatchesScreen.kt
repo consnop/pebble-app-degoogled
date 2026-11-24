@@ -180,6 +180,7 @@ import io.rebble.libpebblecommon.connection.PebbleDevice
 import io.rebble.libpebblecommon.connection.bt.BluetoothState
 import io.rebble.libpebblecommon.connection.bt.ble.pebble.ReversePpogVersion
 import io.rebble.libpebblecommon.connection.color
+import io.rebble.libpebblecommon.connection.devconnection.DevConnectionServer
 import io.rebble.libpebblecommon.connection.endpointmanager.FirmwareUpdateErrorStarting
 import io.rebble.libpebblecommon.connection.endpointmanager.FirmwareUpdater
 import io.rebble.libpebblecommon.connection.endpointmanager.LanguagePackInstallState
@@ -1484,30 +1485,18 @@ fun WatchMenu(watch: PebbleDevice, navBarNav: NavBarNav) {
 
                 if (active) {
                     if (config.watchConfig.lanDevConnection) {
-                        val (v4, v6) = remember { getIPAddress() }
-                        v4?.let {
-                            Box(
-                                modifier = Modifier
-                                    .padding(horizontal = 12.dp, vertical = 12.dp)
-                                    .fillMaxWidth()
-                            ) {
-                                Text(
-                                    text = "IPv4: $v4",
-                                    style = MaterialTheme.typography.labelMedium,
-                                )
-                            }
-                        }
-                        v6?.let {
-                            Box(
-                                modifier = Modifier
-                                    .padding(horizontal = 12.dp, vertical = 12.dp)
-                                    .fillMaxWidth()
-                            ) {
-                                Text(
-                                    text = "IPv6: $v6",
-                                    style = MaterialTheme.typography.labelMedium,
-                                )
-                            }
+                        // Gravel: the server listens on loopback only, so the phone's network
+                        // addresses would not reach it; a computer comes in through adb.
+                        Box(
+                            modifier = Modifier
+                                .padding(horizontal = 12.dp, vertical = 12.dp)
+                                .fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "On this phone only (127.0.0.1:${DevConnectionServer.PORT}). " +
+                                    "Reach it over adb: adb forward tcp:${DevConnectionServer.PORT} tcp:${DevConnectionServer.PORT}",
+                                style = MaterialTheme.typography.labelMedium,
+                            )
                         }
                     } else {
                         Box(
