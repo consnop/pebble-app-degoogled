@@ -2,6 +2,8 @@ package coredevices.util.transcription
 
 import com.anopticlabs.gravel.network.EndlessResponse
 import com.anopticlabs.gravel.network.NotOnAllowedNetworkException
+import com.anopticlabs.gravel.transcription.AudioUpload
+import com.anopticlabs.gravel.transcription.DictationAudioCompressor
 import com.russhwolf.settings.MapSettings
 import coredevices.util.CoreConfig
 import coredevices.util.CoreConfigFlow
@@ -83,6 +85,7 @@ class SelfHostedTranscriptionServiceTest {
         val clock: TestTimeSource = TestTimeSource(),
         recordingLimit: Duration = SelfHostedTranscriptionService.RECORDING_REQUEST_LIMIT,
         client: HttpClient? = null,
+        compressor: DictationAudioCompressor? = null,
         handler: suspend MockRequestHandleScope.(HttpRequestData) -> HttpResponseData,
     ) {
         val requests = ArrayList<HttpRequestData>()
@@ -115,6 +118,7 @@ class SelfHostedTranscriptionServiceTest {
             },
             clock = clock,
             recordingLimit = recordingLimit,
+            compressor = compressor,
         )
 
         suspend fun transcribeRecording(pcm: ByteArray = ByteArray(64_000) { 1 }) = service.transcribeRecording(pcm, 16_000)
@@ -194,6 +198,87 @@ class SelfHostedTranscriptionServiceTest {
         // The legacy locale code is normalized before it reaches the server.
         assertTrue(body.contains("name=\"language\"") && body.contains("\r\n\r\nhe\r\n"), body)
         assertEquals(listOf("stt.example.net:443"), h.hostPorts)
+    }
+
+    /** Stands in for the AAC encoder: a marker file, with the PCM sizes it was handed. */
+    private class FakeCompressor(val failure: Exception? = null) : DictationAudioCompressor {
+        val pcmSizes = ArrayList<Int>()
+        override suspend fun compress(pcm16: ByteArray, sampleRate: Int): AudioUpload {
+            pcmSizes += pcm16.size
+            failure?.let { throw it }
+            return AudioUpload("M4A-MARKER".encodeToByteArray(), "dictation.m4a", "audio/mp4")
+        }
+    }
+
+    @Test
+    fun withACompressorADictationGoesUpCompressedWithTheSameFields() = runBlocking {
+        val compressor = FakeCompressor()
+        val h = Harness(model = "elevenlabs/scribe-v2", token = "tok-123", compressor = compressor) { respond(jsonOk("hello"), HttpStatusCode.OK) }
+        assertEquals("hello", h.transcribe(ByteArray(32_000) { 1 }, STTLanguage.Specific(setOf("de"))).text)
+        assertEquals(listOf(32_000), compressor.pcmSizes, "the compressor gets the PCM without a header")
+        val body = h.bodies.single()
+        assertTrue(body.contains("filename=\"dictation.m4a\"") && body.contains("Content-Type: audio/mp4"), body)
+        assertTrue(body.contains("M4A-MARKER") && !body.contains("RIFF"), body)
+        assertTrue(body.contains("name=\"model\"") && body.contains("elevenlabs/scribe-v2"), body)
+        assertTrue(body.contains("name=\"language\"") && body.contains("\r\n\r\nde\r\n"), body)
+        assertEquals("Bearer tok-123", h.requests.single().headers[HttpHeaders.Authorization])
+    }
+
+    @Test
+    fun aServerThatCannotReadTheCompressedFileGetsTheWavOnce() = runBlocking {
+        for (refusal in listOf(HttpStatusCode.BadRequest, HttpStatusCode.UnsupportedMediaType, HttpStatusCode.UnprocessableEntity)) {
+            var calls = 0
+            val h = Harness(compressor = FakeCompressor()) {
+                if (++calls == 1) respond("""{"error":"failed to read audio data"}""", refusal) else respond(jsonOk("from wav"), HttpStatusCode.OK)
+            }
+            assertEquals("from wav", h.transcribe().text, "after $refusal")
+            assertEquals(2, h.requests.size)
+            assertTrue(h.bodies[0].contains("M4A-MARKER"))
+            assertTrue(h.bodies[1].contains("RIFF") && h.bodies[1].contains("filename=\"dictation.wav\""), h.bodies[1])
+        }
+    }
+
+    @Test
+    fun aWavTheServerAlsoRefusesEndsTheDictationAsItsError() = runBlocking {
+        val h = Harness(compressor = FakeCompressor()) { respond("bad", HttpStatusCode.BadRequest) }
+        val e = assertFailsWith<TranscriptionException.TranscriptionServiceError> { h.transcribe() }
+        assertTrue(e.message!!.contains("400"), e.message)
+        assertEquals(2, h.requests.size, "the WAV goes once, not again")
+    }
+
+    @Test
+    fun otherFailuresOfTheCompressedUploadAreNotRetriedAsWav() = runBlocking {
+        val h = Harness(compressor = FakeCompressor()) { respond("denied", HttpStatusCode.Unauthorized) }
+        assertFailsWith<TranscriptionException.TranscriptionServiceError> { h.transcribe() }
+        assertEquals(1, h.requests.size)
+    }
+
+    @Test
+    fun aCompressorFailureSendsTheWav() = runBlocking {
+        val compressor = FakeCompressor(failure = IllegalStateException("no AAC encoder"))
+        val h = Harness(compressor = compressor) { respond(jsonOk("ok"), HttpStatusCode.OK) }
+        assertEquals("ok", h.transcribe().text)
+        assertEquals(1, compressor.pcmSizes.size)
+        assertTrue(h.bodies.single().contains("RIFF"), h.bodies.single())
+    }
+
+    @Test
+    fun aCancelDuringCompressionIsNotTurnedIntoAWavUpload() = runBlocking {
+        val h = Harness(compressor = FakeCompressor(failure = CancellationException("session superseded"))) { respond(jsonOk("ok"), HttpStatusCode.OK) }
+        assertFailsWith<CancellationException> { h.transcribe() }
+        assertTrue(h.requests.isEmpty())
+    }
+
+    @Test
+    fun recordingsAndTheConnectionTestStayWavWithACompressor() = runBlocking {
+        val compressor = FakeCompressor()
+        val h = Harness(compressor = compressor) { respond(jsonOk("ok"), HttpStatusCode.OK) }
+        h.transcribeRecording()
+        h.service.testConnection("https://stt.example.net/inference", model = null, token = null)
+        assertEquals(2, h.bodies.size)
+        assertTrue(h.bodies[0].contains("RIFF") && h.bodies[0].contains("filename=\"recording.wav\""), h.bodies[0])
+        assertTrue(h.bodies[1].contains("RIFF"), h.bodies[1])
+        assertTrue(compressor.pcmSizes.isEmpty())
     }
 
     @Test

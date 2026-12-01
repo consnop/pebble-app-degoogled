@@ -132,7 +132,8 @@ val utilModule = module {
     // Fork: the self-hosted transcription server and what it remembers
     // (encrypted bearer token, pinned certificate).
     single { SelfHostedServerStore(get(), get()) }
-    single { SelfHostedTranscriptionService(get(), get(), get(), get()) }
+    // Gravel: dictation uploads are compressed where the platform registers a compressor.
+    single { SelfHostedTranscriptionService(get(), get(), get(), get(), compressor = getOrNull()) }
     singleOf(::WisprFlowRESTTranscriptionService)
     singleOf(::KirinkiTranscriptionService)
     // Fork: permanently signed out. UsersDaoImpl's auth-restoration observer

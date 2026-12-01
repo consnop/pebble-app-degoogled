@@ -1,6 +1,8 @@
 package coredevices.util.transcription
 
 import co.touchlab.kermit.Logger
+import com.anopticlabs.gravel.transcription.AudioUpload
+import com.anopticlabs.gravel.transcription.DictationAudioCompressor
 import com.anopticlabs.gravel.network.NotOnAllowedNetworkException
 import com.anopticlabs.gravel.network.UnmeteredWifi
 import com.anopticlabs.gravel.network.readBody
@@ -70,6 +72,12 @@ import kotlin.time.TimeSource
  * [TranscriptionException.ServerNotAllowedOnNetwork]. The connection test
  * is not held to the rule. Notebook recordings go through
  * [transcribeRecording], on clients of their own.
+ *
+ * Gravel: with a [compressor], a dictation goes up compressed instead of
+ * as WAV. A server that refuses the file as malformed or of an unsupported
+ * type (whisper.cpp's server without `--convert` answers 400) gets the
+ * WAV once more in the same session. Notebook recordings and the
+ * connection test stay WAV.
  */
 class SelfHostedTranscriptionService(
     private val coreConfigFlow: CoreConfigFlow,
@@ -78,6 +86,7 @@ class SelfHostedTranscriptionService(
     private val clientFactory: SelfHostedClientFactory,
     private val clock: TimeSource = TimeSource.Monotonic,
     private val recordingLimit: Duration = RECORDING_REQUEST_LIMIT,
+    private val compressor: DictationAudioCompressor? = null,
 ) : TranscriptionService {
     companion object {
         private val logger = Logger.withTag("SelfHostedTranscriptionService")
@@ -108,6 +117,9 @@ class SelfHostedTranscriptionService(
         /** Gravel: what a server's successful replies carry when it transcribes dictation apart from long recordings. */
         internal const val DICTATION_LANE_HEADER = "Gravel-Dictation-Lane"
         internal const val DICTATION_LANE_SEPARATE = "separate"
+
+        /** Gravel: the answers that mean the server cannot read a compressed dictation, which then goes again as WAV. */
+        private val FORMAT_REFUSALS = setOf(HttpStatusCode.BadRequest, HttpStatusCode.UnsupportedMediaType, HttpStatusCode.UnprocessableEntity)
     }
 
     /** What a request came back with, the body already bounded. */
@@ -177,11 +189,36 @@ class SelfHostedTranscriptionService(
         val buffer = Buffer()
         frames.collect { buffer.write(it) }
         if (buffer.size == 0L) throw TranscriptionException.NoSpeechDetected("No audio data received", MODEL)
-        val wav = wavOf(buffer.readByteArray(), sampleRate)
+        val pcm = buffer.readByteArray()
         if (!allowedOnCurrentNetwork()) throw TranscriptionException.ServerNotAllowedOnNetwork(MODEL)
         val wifiOnly = !config.serverOnMobileData
-        val reply = post(dictationClients.clientFor(url, wifiOnly), url, wav, config.serverModel, store.tokenFor(serverHostPort(url)), languageCode(language), wifiOnly)
+        val client = dictationClients.clientFor(url, wifiOnly)
+        val model = config.serverModel
+        val token = store.tokenFor(serverHostPort(url))
+        val code = languageCode(language)
+        val wav = { AudioUpload(wavOf(pcm, sampleRate), "dictation.wav", "audio/wav") }
+        val compressed = compressedOrNull(pcm, sampleRate)
+        var reply = post(client, url, compressed ?: wav(), model, token, code, wifiOnly)
+        if (compressed != null && reply.status in FORMAT_REFUSALS) {
+            logger.i { "Server refused ${compressed.contentType} with HTTP ${reply.status.value}; sending WAV" }
+            reply = post(client, url, wav(), model, token, code, wifiOnly)
+        }
         emit(TranscriptionSessionStatus.Transcription(transcriptOf(reply), MODEL))
+    }
+
+    /** Gravel: [pcm] through [compressor], or null without one or when it fails, so the dictation goes as WAV. */
+    private suspend fun compressedOrNull(pcm: ByteArray, sampleRate: Int): AudioUpload? {
+        val compressor = compressor ?: return null
+        return try {
+            compressor.compress(pcm, sampleRate).also {
+                logger.d { "Dictation upload: ${it.bytes.size} bytes of ${it.contentType} for ${pcm.size} bytes of PCM" }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger.w(e) { "Could not compress the dictation; sending WAV" }
+            null
+        }
     }
 
     /**
@@ -195,7 +232,7 @@ class SelfHostedTranscriptionService(
     suspend fun transcribeRecording(pcm16: ByteArray, sampleRate: Int): String {
         val url = configuredUrl() ?: throw TranscriptionException.TranscriptionServiceUnavailable(MODEL)
         if (pcm16.isEmpty()) throw TranscriptionException.NoSpeechDetected("No audio data received", MODEL)
-        val wav = wavOf(pcm16, sampleRate)
+        val wav = AudioUpload(wavOf(pcm16, sampleRate), "recording.wav", "audio/wav")
         if (!allowedOnCurrentNetwork()) throw TranscriptionException.ServerNotAllowedOnNetwork(MODEL)
         val wifiOnly = !config.serverOnMobileData
         val language = normalizeSpokenLanguage(config.spokenLanguage)
@@ -203,7 +240,7 @@ class SelfHostedTranscriptionService(
         val reply = try {
             // Null only when this limit's own timer ran out (kotlinx.coroutines 1.11.0, Timeout.kt, withTimeoutOrNull).
             withTimeoutOrNull(recordingLimit) {
-                post(recordingClients.clientFor(url, wifiOnly), url, wav, config.serverModel, store.tokenFor(serverHostPort(url)), language, wifiOnly, "recording.wav")
+                post(recordingClients.clientFor(url, wifiOnly), url, wav, config.serverModel, store.tokenFor(serverHostPort(url)), language, wifiOnly)
             } ?: run {
                 // A caller's cancel that came as the limit ran out stays a cancel.
                 currentCoroutineContext().ensureActive()
@@ -239,7 +276,7 @@ class SelfHostedTranscriptionService(
         val hostPort = serverHostPort(url) ?: throw TranscriptionException.TranscriptionServiceUnavailable(MODEL)
         val client = clientFactory.create(hostPort, { store.pinnedFingerprint(hostPort) }, wifiOnly = false, DICTATION_ANSWER_WAIT)
         return try {
-            val wav = wavOf(ByteArray(TEST_SAMPLE_RATE * 2), TEST_SAMPLE_RATE)
+            val wav = AudioUpload(wavOf(ByteArray(TEST_SAMPLE_RATE * 2), TEST_SAMPLE_RATE), "dictation.wav", "audio/wav")
             post(client, url, wav, model, token, language = null, wifiOnly = false).status.value
         } finally {
             client.close()
@@ -256,19 +293,18 @@ class SelfHostedTranscriptionService(
     private suspend fun post(
         client: HttpClient,
         url: String,
-        wav: ByteArray,
+        upload: AudioUpload,
         model: String?,
         token: String?,
         language: String?,
         wifiOnly: Boolean,
-        fileName: String = "dictation.wav",
     ): ServerReply {
         val parts = formData {
             append(
-                "file", wav,
+                "file", upload.bytes,
                 Headers.build {
-                    append(HttpHeaders.ContentType, "audio/wav")
-                    append(HttpHeaders.ContentDisposition, "filename=\"$fileName\"")
+                    append(HttpHeaders.ContentType, upload.contentType)
+                    append(HttpHeaders.ContentDisposition, "filename=\"${upload.fileName}\"")
                 },
             )
             append("response_format", "json")
