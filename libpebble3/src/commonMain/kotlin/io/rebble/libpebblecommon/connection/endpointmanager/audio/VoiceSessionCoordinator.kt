@@ -2,6 +2,7 @@ package io.rebble.libpebblecommon.connection.endpointmanager.audio
 
 import co.touchlab.kermit.Logger
 import com.anopticlabs.gravel.link.LinkPace
+import com.anopticlabs.gravel.power.CpuWakeLock
 import com.anopticlabs.gravel.watchapp.WatchAppCaptures
 import io.rebble.libpebblecommon.SystemAppIDs
 import io.rebble.libpebblecommon.packets.Result
@@ -78,6 +79,10 @@ import kotlin.uuid.Uuid
  * provider, under the same bound, deadline and supersede rules, skips the
  * provider's readiness check, and has its setup reply held for the fast
  * link ([awaitFastLink]).
+ *
+ * Gravel: from the end of the recording until the answer or the failure
+ * is sent, [wakeLock] keeps the phone's CPU running, so a suspended phone
+ * cannot stall the decode's network request while the watch waits.
  */
 internal class VoiceSessionCoordinator(
     private val scope: CoroutineScope,
@@ -93,6 +98,7 @@ internal class VoiceSessionCoordinator(
     private val linkPace: StateFlow<LinkPace> = MutableStateFlow(LinkPace.Unknown),
     private val requestFastLink: () -> Unit = {},
     private val languageUpdates: Flow<VoiceService.LanguageUpdate> = emptyFlow(),
+    private val wakeLock: CpuWakeLock = CpuWakeLock.None,
 ) {
     companion object {
         private val logger = Logger.withTag("VoiceSession")
@@ -112,6 +118,9 @@ internal class VoiceSessionCoordinator(
          * peripheral latency 30).
          */
         val FAST_LINK_WAIT = 6.seconds
+
+        /** Past the deadline, the most the wake lock stays held for sending the answer. */
+        val ANSWER_SEND_ALLOWANCE = 5.seconds
     }
 
     /** Collects setup requests for the life of [scope]; one job per session, each superseding the last. */
@@ -209,19 +218,24 @@ internal class VoiceSessionCoordinator(
                     end(TranscriptionResult.Failed)
                     return@coroutineScope
                 }
-                val result = withTimeoutOrNull(deadline) { transcription.await() }?.boundedForProtocol()
+                val result = wakeLock.holding(deadline + ANSWER_SEND_ALLOWANCE) {
+                    val answer = withTimeoutOrNull(deadline) { transcription.await() }?.boundedForProtocol()
+                    if (answer != null) {
+                        logger.i { "Voice session ${request.sessionId} completed with result: ${describe(answer)}" }
+                        sendDictationResult(sessionId, answer, request.appUuid)
+                    } else {
+                        // Lost: the watch is told now, one margin before its own clock runs
+                        // out. The decode keeps running so the speed record sees its real
+                        // duration; its result is only logged, without the wake lock.
+                        logger.w { "Voice session ${request.sessionId} missed the ${deadline} deadline; reporting failure and keeping the decode" }
+                        sendDictationResult(sessionId, TranscriptionResult.Failed, request.appUuid)
+                    }
+                    answer
+                }
                 if (result != null) {
-                    logger.i { "Voice session ${request.sessionId} completed with result: ${describe(result)}" }
-                    sendDictationResult(sessionId, result, request.appUuid)
                     end(result)
                     return@coroutineScope
                 }
-
-                // Lost: the watch is told now, one margin before its own clock runs
-                // out. The decode keeps running so the speed record sees its real
-                // duration; its result is only logged.
-                logger.w { "Voice session ${request.sessionId} missed the ${deadline} deadline; reporting failure and keeping the decode" }
-                sendDictationResult(sessionId, TranscriptionResult.Failed, request.appUuid)
                 end(TranscriptionResult.Failed)
                 val late = transcription.await()
                 logger.i { "Lost voice session ${request.sessionId} finished late with ${describe(late)}" }

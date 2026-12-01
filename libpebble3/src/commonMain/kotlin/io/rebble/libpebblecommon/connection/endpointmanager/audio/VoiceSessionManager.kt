@@ -1,6 +1,7 @@
 package io.rebble.libpebblecommon.connection.endpointmanager.audio
 
 import com.anopticlabs.gravel.link.WatchLinkPace
+import com.anopticlabs.gravel.power.CpuWakeLock
 import com.anopticlabs.gravel.watchapp.InjectedWatchAppCaptures
 import io.rebble.libpebblecommon.di.ConnectionCoroutineScope
 import io.rebble.libpebblecommon.packets.DictationResult
@@ -38,6 +39,7 @@ class VoiceSessionManager(
     private val transcriptionProvider: TranscriptionProvider,
     private val watchAppCaptures: InjectedWatchAppCaptures,
     private val linkPace: WatchLinkPace,
+    private val wakeLock: CpuWakeLock,
 ) {
     private val _currentSession = MutableStateFlow<CurrentSession?>(null)
     val currentSession = _currentSession.asStateFlow()
@@ -124,6 +126,7 @@ class VoiceSessionManager(
         linkPace = linkPace.pace,
         requestFastLink = linkPace::requestFast,
         languageUpdates = voiceService.languageUpdates,
+        wakeLock = wakeLock,
         onSessionStarted = { request ->
             _currentSession.value = CurrentSession(request, CompletableDeferred())
         },
