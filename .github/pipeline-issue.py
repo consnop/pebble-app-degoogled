@@ -8,6 +8,9 @@ Each failed attempt at a tag (a new patch set) gets a new issue, so every attemp
 routine again. A rerun of the same patch set (the daily schedule) files nothing new. After MAX_ISSUES
 issues for one tag the pipeline stops filing and asks for a human, so a bad fix can't loop.
 
+A repo with issues disabled (the Gravel fork: enabling them needs admin) has nothing to close, so `close`
+succeeds; `report` can file nothing, so it fails with an annotation saying the routine won't start.
+
 Env: GH_TOKEN, GITHUB_REPOSITORY, TAG, RELEASE (<tag>-consnop-<patch id>), RUN_ID, RUN_URL,
 UPSTREAM (a name for the issue text), DRY_RUN=1 to print instead of writing.
 """
@@ -32,6 +35,10 @@ def gh(*args, write=False):
         print("DRY RUN: gh", *args[:4], "...")
         return ""
     return subprocess.run(["gh", *args], check=True, capture_output=True, text=True).stdout
+
+
+def issues_enabled():
+    return json.loads(gh("api", f"repos/{repo}"))["has_issues"]
 
 
 def tag_issues():
@@ -121,9 +128,16 @@ def close():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["report"] and sys.argv[2:] in (["conflict"], ["build"]):
-        report(sys.argv[2])
-    elif sys.argv[1:] == ["close"]:
-        close()
-    else:
+    command = sys.argv[1:]
+    if command not in (["report", "conflict"], ["report", "build"], ["close"]):
         sys.exit(__doc__)
+    if not issues_enabled():
+        if command == ["close"]:
+            print(f"Issues are disabled on {repo}; nothing to close.")
+            sys.exit(0)
+        print(f"::error::Issues are disabled on {repo}, so no issue was filed and the conflict routine won't start.")
+        sys.exit(1)
+    if command[0] == "report":
+        report(command[1])
+    else:
+        close()
