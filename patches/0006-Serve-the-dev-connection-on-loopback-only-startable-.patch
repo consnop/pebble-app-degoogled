@@ -1,7 +1,7 @@
 From e9beaa1678c4fceff183502cd247018346779f72 Mon Sep 17 00:00:00 2001
 From: consnop <consnop@users.noreply.github.com>
 Date: Tue, 24 Nov 2026 11:18:30 +0100
-Subject: [PATCH 6/6] Serve the dev connection on loopback only, startable from
+Subject: [PATCH 6/8] Serve the dev connection on loopback only, startable from
  adb
 
 The dev connection server bound 0.0.0.0:9000 with no authentication, so

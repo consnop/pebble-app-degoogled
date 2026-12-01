@@ -1,0 +1,446 @@
+From 437a26e09c187f6a9f348388bf354b14be958d8d Mon Sep 17 00:00:00 2001
+From: consnop <consnop@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 20:53:05 +0100
+Subject: [PATCH 8/8] Upload dictation to the self-hosted server as AAC instead
+ of WAV
+
+The server path sent each dictation as 16 kHz 16-bit WAV, 32 KB per
+second of speech, under a 10 s timeout. On a public Wi-Fi with a slow
+uplink (measured 16 KB/s on eduroam, 380 KB/s down) a 6 s dictation
+needed about 12 s just to upload, so the watch showed "try again" for
+everything but short phrases.
+
+Dictation now goes up as AAC-LC at 32 kbps in an .m4a file, made with
+the platform's MediaCodec encoder and MediaMuxer (present on every
+supported Android version). Measured on a Poco F1 (c2.android.aac.encoder):
+6 s of speech is 27 KB instead of 192 KB, 15 s is 63 KB instead of
+480 KB, encoded in about 0.4 s, and whisper base.en transcribes the round
+trip word for word like the original.
+
+A server that answers 400, 415 or 422 to the compressed file gets the
+WAV once more in the same session: whisper.cpp's server reads only WAV,
+MP3 and FLAC unless started with --convert, and answers 400 otherwise.
+If encoding fails, the WAV goes as before. Notebook recordings and the
+connection test still send WAV.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../coreapp/di/androidDefaultModule.kt        |  3 +
+ .../coredevices/coreapp/di/utilModule.kt      |  3 +-
+ .../SelfHostedTranscriptionServiceTest.kt     | 85 +++++++++++++++++
+ .../transcription/AacDictationCompressor.kt   | 93 +++++++++++++++++++
+ .../transcription/DictationAudioCompressor.kt | 13 +++
+ .../SelfHostedTranscriptionService.kt         | 56 +++++++++--
+ 6 files changed, 242 insertions(+), 11 deletions(-)
+ create mode 100644 util/src/androidMain/kotlin/com/anopticlabs/gravel/transcription/AacDictationCompressor.kt
+ create mode 100644 util/src/commonMain/kotlin/com/anopticlabs/gravel/transcription/DictationAudioCompressor.kt
+
+diff --git a/composeApp/src/androidMain/kotlin/coredevices/coreapp/di/androidDefaultModule.kt b/composeApp/src/androidMain/kotlin/coredevices/coreapp/di/androidDefaultModule.kt
+index 9a789cad..f4629e54 100644
+--- a/composeApp/src/androidMain/kotlin/coredevices/coreapp/di/androidDefaultModule.kt
++++ b/composeApp/src/androidMain/kotlin/coredevices/coreapp/di/androidDefaultModule.kt
+@@ -12,6 +12,8 @@ import com.anopticlabs.gravel.pkjs.NetworkDenyEnforcement
+ import com.anopticlabs.gravel.pkjs.udpFilterEnforcement
+ import com.anopticlabs.gravel.pkjs.webViewMajorVersion
+ import com.anopticlabs.gravel.socketfilter.UdpSocketFilter
++import com.anopticlabs.gravel.transcription.AacDictationCompressor
++import com.anopticlabs.gravel.transcription.DictationAudioCompressor
+ import coredevices.analytics.createAndroidAnalytics
+ import coredevices.coreapp.PebbleBackgroundManager
+ import coredevices.coreapp.appVersionName
+@@ -85,6 +87,7 @@ val androidDefaultModule = module {
+     singleOf(::AndroidCompanionDevice) bind CompanionDevice::class
+     singleOf(::AndroidUnmeteredWifi) bind UnmeteredWifi::class
+     single<SelfHostedClientFactory> { AndroidSelfHostedClientFactory(get<AndroidUnmeteredWifi>()::binding) }
++    single<DictationAudioCompressor> { AacDictationCompressor(androidContext().cacheDir) }
+     // Fork: Play in-app updates removed; see NoOpAppUpdate.
+     singleOf(::NoOpAppUpdate) bind AppUpdate::class
+     single {
+diff --git a/composeApp/src/commonMain/kotlin/coredevices/coreapp/di/utilModule.kt b/composeApp/src/commonMain/kotlin/coredevices/coreapp/di/utilModule.kt
+index 0e4c411c..23212bf3 100644
+--- a/composeApp/src/commonMain/kotlin/coredevices/coreapp/di/utilModule.kt
++++ b/composeApp/src/commonMain/kotlin/coredevices/coreapp/di/utilModule.kt
+@@ -132,7 +132,8 @@ val utilModule = module {
+     // Fork: the self-hosted transcription server and what it remembers
+     // (encrypted bearer token, pinned certificate).
+     single { SelfHostedServerStore(get(), get()) }
+-    single { SelfHostedTranscriptionService(get(), get(), get(), get()) }
++    // Gravel: dictation uploads are compressed where the platform registers a compressor.
++    single { SelfHostedTranscriptionService(get(), get(), get(), get(), compressor = getOrNull()) }
+     singleOf(::WisprFlowRESTTranscriptionService)
+     singleOf(::KirinkiTranscriptionService)
+     // Fork: permanently signed out. UsersDaoImpl's auth-restoration observer
+diff --git a/util/src/androidHostTest/kotlin/coredevices/util/transcription/SelfHostedTranscriptionServiceTest.kt b/util/src/androidHostTest/kotlin/coredevices/util/transcription/SelfHostedTranscriptionServiceTest.kt
+index c2288fe0..778b9811 100644
+--- a/util/src/androidHostTest/kotlin/coredevices/util/transcription/SelfHostedTranscriptionServiceTest.kt
++++ b/util/src/androidHostTest/kotlin/coredevices/util/transcription/SelfHostedTranscriptionServiceTest.kt
+@@ -2,6 +2,8 @@ package coredevices.util.transcription
+ 
+ import com.anopticlabs.gravel.network.EndlessResponse
+ import com.anopticlabs.gravel.network.NotOnAllowedNetworkException
++import com.anopticlabs.gravel.transcription.AudioUpload
++import com.anopticlabs.gravel.transcription.DictationAudioCompressor
+ import com.russhwolf.settings.MapSettings
+ import coredevices.util.CoreConfig
+ import coredevices.util.CoreConfigFlow
+@@ -83,6 +85,7 @@ class SelfHostedTranscriptionServiceTest {
+         val clock: TestTimeSource = TestTimeSource(),
+         recordingLimit: Duration = SelfHostedTranscriptionService.RECORDING_REQUEST_LIMIT,
+         client: HttpClient? = null,
++        compressor: DictationAudioCompressor? = null,
+         handler: suspend MockRequestHandleScope.(HttpRequestData) -> HttpResponseData,
+     ) {
+         val requests = ArrayList<HttpRequestData>()
+@@ -115,6 +118,7 @@ class SelfHostedTranscriptionServiceTest {
+             },
+             clock = clock,
+             recordingLimit = recordingLimit,
++            compressor = compressor,
+         )
+ 
+         suspend fun transcribeRecording(pcm: ByteArray = ByteArray(64_000) { 1 }) = service.transcribeRecording(pcm, 16_000)
+@@ -196,6 +200,87 @@ class SelfHostedTranscriptionServiceTest {
+         assertEquals(listOf("stt.example.net:443"), h.hostPorts)
+     }
+ 
++    /** Stands in for the AAC encoder: a marker file, with the PCM sizes it was handed. */
++    private class FakeCompressor(val failure: Exception? = null) : DictationAudioCompressor {
++        val pcmSizes = ArrayList<Int>()
++        override suspend fun compress(pcm16: ByteArray, sampleRate: Int): AudioUpload {
++            pcmSizes += pcm16.size
++            failure?.let { throw it }
++            return AudioUpload("M4A-MARKER".encodeToByteArray(), "dictation.m4a", "audio/mp4")
++        }
++    }
++
++    @Test
++    fun withACompressorADictationGoesUpCompressedWithTheSameFields() = runBlocking {
++        val compressor = FakeCompressor()
++        val h = Harness(model = "elevenlabs/scribe-v2", token = "tok-123", compressor = compressor) { respond(jsonOk("hello"), HttpStatusCode.OK) }
++        assertEquals("hello", h.transcribe(ByteArray(32_000) { 1 }, STTLanguage.Specific(setOf("de"))).text)
++        assertEquals(listOf(32_000), compressor.pcmSizes, "the compressor gets the PCM without a header")
++        val body = h.bodies.single()
++        assertTrue(body.contains("filename=\"dictation.m4a\"") && body.contains("Content-Type: audio/mp4"), body)
++        assertTrue(body.contains("M4A-MARKER") && !body.contains("RIFF"), body)
++        assertTrue(body.contains("name=\"model\"") && body.contains("elevenlabs/scribe-v2"), body)
++        assertTrue(body.contains("name=\"language\"") && body.contains("\r\n\r\nde\r\n"), body)
++        assertEquals("Bearer tok-123", h.requests.single().headers[HttpHeaders.Authorization])
++    }
++
++    @Test
++    fun aServerThatCannotReadTheCompressedFileGetsTheWavOnce() = runBlocking {
++        for (refusal in listOf(HttpStatusCode.BadRequest, HttpStatusCode.UnsupportedMediaType, HttpStatusCode.UnprocessableEntity)) {
++            var calls = 0
++            val h = Harness(compressor = FakeCompressor()) {
++                if (++calls == 1) respond("""{"error":"failed to read audio data"}""", refusal) else respond(jsonOk("from wav"), HttpStatusCode.OK)
++            }
++            assertEquals("from wav", h.transcribe().text, "after $refusal")
++            assertEquals(2, h.requests.size)
++            assertTrue(h.bodies[0].contains("M4A-MARKER"))
++            assertTrue(h.bodies[1].contains("RIFF") && h.bodies[1].contains("filename=\"dictation.wav\""), h.bodies[1])
++        }
++    }
++
++    @Test
++    fun aWavTheServerAlsoRefusesEndsTheDictationAsItsError() = runBlocking {
++        val h = Harness(compressor = FakeCompressor()) { respond("bad", HttpStatusCode.BadRequest) }
++        val e = assertFailsWith<TranscriptionException.TranscriptionServiceError> { h.transcribe() }
++        assertTrue(e.message!!.contains("400"), e.message)
++        assertEquals(2, h.requests.size, "the WAV goes once, not again")
++    }
++
++    @Test
++    fun otherFailuresOfTheCompressedUploadAreNotRetriedAsWav() = runBlocking {
++        val h = Harness(compressor = FakeCompressor()) { respond("denied", HttpStatusCode.Unauthorized) }
++        assertFailsWith<TranscriptionException.TranscriptionServiceError> { h.transcribe() }
++        assertEquals(1, h.requests.size)
++    }
++
++    @Test
++    fun aCompressorFailureSendsTheWav() = runBlocking {
++        val compressor = FakeCompressor(failure = IllegalStateException("no AAC encoder"))
++        val h = Harness(compressor = compressor) { respond(jsonOk("ok"), HttpStatusCode.OK) }
++        assertEquals("ok", h.transcribe().text)
++        assertEquals(1, compressor.pcmSizes.size)
++        assertTrue(h.bodies.single().contains("RIFF"), h.bodies.single())
++    }
++
++    @Test
++    fun aCancelDuringCompressionIsNotTurnedIntoAWavUpload() = runBlocking {
++        val h = Harness(compressor = FakeCompressor(failure = CancellationException("session superseded"))) { respond(jsonOk("ok"), HttpStatusCode.OK) }
++        assertFailsWith<CancellationException> { h.transcribe() }
++        assertTrue(h.requests.isEmpty())
++    }
++
++    @Test
++    fun recordingsAndTheConnectionTestStayWavWithACompressor() = runBlocking {
++        val compressor = FakeCompressor()
++        val h = Harness(compressor = compressor) { respond(jsonOk("ok"), HttpStatusCode.OK) }
++        h.transcribeRecording()
++        h.service.testConnection("https://stt.example.net/inference", model = null, token = null)
++        assertEquals(2, h.bodies.size)
++        assertTrue(h.bodies[0].contains("RIFF") && h.bodies[0].contains("filename=\"recording.wav\""), h.bodies[0])
++        assertTrue(h.bodies[1].contains("RIFF"), h.bodies[1])
++        assertTrue(compressor.pcmSizes.isEmpty())
++    }
++
+     @Test
+     fun omitsModelLanguageAndAuthWhenUnset() = runBlocking {
+         val h = Harness { respond(jsonOk("ok"), HttpStatusCode.OK) }
+diff --git a/util/src/androidMain/kotlin/com/anopticlabs/gravel/transcription/AacDictationCompressor.kt b/util/src/androidMain/kotlin/com/anopticlabs/gravel/transcription/AacDictationCompressor.kt
+new file mode 100644
+index 00000000..4fc6d901
+--- /dev/null
++++ b/util/src/androidMain/kotlin/com/anopticlabs/gravel/transcription/AacDictationCompressor.kt
+@@ -0,0 +1,93 @@
++package com.anopticlabs.gravel.transcription
++
++import android.media.MediaCodec
++import android.media.MediaCodecInfo
++import android.media.MediaFormat
++import android.media.MediaMuxer
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.ensureActive
++import kotlinx.coroutines.withContext
++import java.io.File
++
++/**
++ * [DictationAudioCompressor] as AAC-LC in an MPEG-4 file (`.m4a`), through the platform's
++ * encoder and muxer, both present on every Android version Gravel supports. At [BIT_RATE] a
++ * second of speech is 4 KB, an eighth of the PCM. The muxer writes only to a file, so each
++ * call goes through a temporary one in [tempDir].
++ */
++class AacDictationCompressor(private val tempDir: File) : DictationAudioCompressor {
++    private companion object {
++        const val MIME = MediaFormat.MIMETYPE_AUDIO_AAC
++        const val BIT_RATE = 32_000
++        const val TIMEOUT_US = 10_000L
++    }
++
++    override suspend fun compress(pcm16: ByteArray, sampleRate: Int): AudioUpload = withContext(Dispatchers.IO) {
++        val file = File.createTempFile("dictation", ".m4a", tempDir)
++        try {
++            encode(pcm16, sampleRate, file)
++            AudioUpload(file.readBytes(), "dictation.m4a", "audio/mp4")
++        } finally {
++            file.delete()
++        }
++    }
++
++    private fun CoroutineScope.encode(pcm: ByteArray, sampleRate: Int, file: File) {
++        val format = MediaFormat.createAudioFormat(MIME, sampleRate, 1).apply {
++            setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
++            setInteger(MediaFormat.KEY_BIT_RATE, BIT_RATE)
++        }
++        val codec = MediaCodec.createEncoderByType(MIME)
++        var muxer: MediaMuxer? = null
++        try {
++            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
++            codec.start()
++            val out = MediaMuxer(file.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4).also { muxer = it }
++            val info = MediaCodec.BufferInfo()
++            var track = -1
++            var offset = 0
++            var inputDone = false
++            while (true) {
++                ensureActive()
++                if (!inputDone) {
++                    val index = codec.dequeueInputBuffer(TIMEOUT_US)
++                    if (index >= 0) {
++                        val buffer = checkNotNull(codec.getInputBuffer(index))
++                        buffer.clear()
++                        // Whole 16-bit samples only, so a buffer never splits one.
++                        val size = minOf(buffer.remaining(), pcm.size - offset) and 1.inv()
++                        buffer.put(pcm, offset, size)
++                        val presentationUs = (offset / 2).toLong() * 1_000_000L / sampleRate
++                        offset += size
++                        inputDone = offset >= pcm.size
++                        codec.queueInputBuffer(index, 0, size, presentationUs, if (inputDone) MediaCodec.BUFFER_FLAG_END_OF_STREAM else 0)
++                    }
++                }
++                val index = codec.dequeueOutputBuffer(info, TIMEOUT_US)
++                if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
++                    track = out.addTrack(codec.outputFormat)
++                    out.start()
++                } else if (index >= 0) {
++                    // The codec config travels in the track format; the muxer takes only frames.
++                    val isFrame = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0 && info.size > 0
++                    if (isFrame) {
++                        check(track >= 0) { "encoder produced a frame before its format" }
++                        val buffer = checkNotNull(codec.getOutputBuffer(index))
++                        buffer.position(info.offset)
++                        buffer.limit(info.offset + info.size)
++                        out.writeSampleData(track, buffer, info)
++                    }
++                    codec.releaseOutputBuffer(index, false)
++                    if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
++                }
++            }
++            out.stop()
++        } finally {
++            runCatching { codec.stop() }
++            codec.release()
++            // A muxer stopped above releases cleanly; one left started by a failure throws from its stop.
++            muxer?.let { runCatching { it.release() } }
++        }
++    }
++}
+diff --git a/util/src/commonMain/kotlin/com/anopticlabs/gravel/transcription/DictationAudioCompressor.kt b/util/src/commonMain/kotlin/com/anopticlabs/gravel/transcription/DictationAudioCompressor.kt
+new file mode 100644
+index 00000000..651d891a
+--- /dev/null
++++ b/util/src/commonMain/kotlin/com/anopticlabs/gravel/transcription/DictationAudioCompressor.kt
+@@ -0,0 +1,13 @@
++package com.anopticlabs.gravel.transcription
++
++/** One audio file as the server upload's `file` part. */
++class AudioUpload(val bytes: ByteArray, val fileName: String, val contentType: String)
++
++/**
++ * Shrinks a dictation's audio before it goes to the user's server. Raw 16 kHz PCM is 32 KB per
++ * second of speech, which a slow uplink (public Wi-Fi) cannot carry inside the watch's deadline.
++ */
++fun interface DictationAudioCompressor {
++    /** [pcm16] (mono, 16-bit little-endian, at [sampleRate]) as a compressed file; throws when it cannot. */
++    suspend fun compress(pcm16: ByteArray, sampleRate: Int): AudioUpload
++}
+diff --git a/util/src/commonMain/kotlin/coredevices/util/transcription/SelfHostedTranscriptionService.kt b/util/src/commonMain/kotlin/coredevices/util/transcription/SelfHostedTranscriptionService.kt
+index b34b524c..33b45bc0 100644
+--- a/util/src/commonMain/kotlin/coredevices/util/transcription/SelfHostedTranscriptionService.kt
++++ b/util/src/commonMain/kotlin/coredevices/util/transcription/SelfHostedTranscriptionService.kt
+@@ -1,6 +1,8 @@
+ package coredevices.util.transcription
+ 
+ import co.touchlab.kermit.Logger
++import com.anopticlabs.gravel.transcription.AudioUpload
++import com.anopticlabs.gravel.transcription.DictationAudioCompressor
+ import com.anopticlabs.gravel.network.NotOnAllowedNetworkException
+ import com.anopticlabs.gravel.network.UnmeteredWifi
+ import com.anopticlabs.gravel.network.readBody
+@@ -70,6 +72,12 @@ import kotlin.time.TimeSource
+  * [TranscriptionException.ServerNotAllowedOnNetwork]. The connection test
+  * is not held to the rule. Notebook recordings go through
+  * [transcribeRecording], on clients of their own.
++ *
++ * Gravel: with a [compressor], a dictation goes up compressed instead of
++ * as WAV. A server that refuses the file as malformed or of an unsupported
++ * type (whisper.cpp's server without `--convert` answers 400) gets the
++ * WAV once more in the same session. Notebook recordings and the
++ * connection test stay WAV.
+  */
+ class SelfHostedTranscriptionService(
+     private val coreConfigFlow: CoreConfigFlow,
+@@ -78,6 +86,7 @@ class SelfHostedTranscriptionService(
+     private val clientFactory: SelfHostedClientFactory,
+     private val clock: TimeSource = TimeSource.Monotonic,
+     private val recordingLimit: Duration = RECORDING_REQUEST_LIMIT,
++    private val compressor: DictationAudioCompressor? = null,
+ ) : TranscriptionService {
+     companion object {
+         private val logger = Logger.withTag("SelfHostedTranscriptionService")
+@@ -108,6 +117,9 @@ class SelfHostedTranscriptionService(
+         /** Gravel: what a server's successful replies carry when it transcribes dictation apart from long recordings. */
+         internal const val DICTATION_LANE_HEADER = "Gravel-Dictation-Lane"
+         internal const val DICTATION_LANE_SEPARATE = "separate"
++
++        /** Gravel: the answers that mean the server cannot read a compressed dictation, which then goes again as WAV. */
++        private val FORMAT_REFUSALS = setOf(HttpStatusCode.BadRequest, HttpStatusCode.UnsupportedMediaType, HttpStatusCode.UnprocessableEntity)
+     }
+ 
+     /** What a request came back with, the body already bounded. */
+@@ -177,13 +189,38 @@ class SelfHostedTranscriptionService(
+         val buffer = Buffer()
+         frames.collect { buffer.write(it) }
+         if (buffer.size == 0L) throw TranscriptionException.NoSpeechDetected("No audio data received", MODEL)
+-        val wav = wavOf(buffer.readByteArray(), sampleRate)
++        val pcm = buffer.readByteArray()
+         if (!allowedOnCurrentNetwork()) throw TranscriptionException.ServerNotAllowedOnNetwork(MODEL)
+         val wifiOnly = !config.serverOnMobileData
+-        val reply = post(dictationClients.clientFor(url, wifiOnly), url, wav, config.serverModel, store.tokenFor(serverHostPort(url)), languageCode(language), wifiOnly)
++        val client = dictationClients.clientFor(url, wifiOnly)
++        val model = config.serverModel
++        val token = store.tokenFor(serverHostPort(url))
++        val code = languageCode(language)
++        val wav = { AudioUpload(wavOf(pcm, sampleRate), "dictation.wav", "audio/wav") }
++        val compressed = compressedOrNull(pcm, sampleRate)
++        var reply = post(client, url, compressed ?: wav(), model, token, code, wifiOnly)
++        if (compressed != null && reply.status in FORMAT_REFUSALS) {
++            logger.i { "Server refused ${compressed.contentType} with HTTP ${reply.status.value}; sending WAV" }
++            reply = post(client, url, wav(), model, token, code, wifiOnly)
++        }
+         emit(TranscriptionSessionStatus.Transcription(transcriptOf(reply), MODEL))
+     }
+ 
++    /** Gravel: [pcm] through [compressor], or null without one or when it fails, so the dictation goes as WAV. */
++    private suspend fun compressedOrNull(pcm: ByteArray, sampleRate: Int): AudioUpload? {
++        val compressor = compressor ?: return null
++        return try {
++            compressor.compress(pcm, sampleRate).also {
++                logger.d { "Dictation upload: ${it.bytes.size} bytes of ${it.contentType} for ${pcm.size} bytes of PCM" }
++            }
++        } catch (e: CancellationException) {
++            throw e
++        } catch (e: Exception) {
++            logger.w(e) { "Could not compress the dictation; sending WAV" }
++            null
++        }
++    }
++
+     /**
+      * Gravel: one Notebook recording, [pcm16] at [sampleRate], sent as a WAV built in memory with
+      * [RECORDING_ANSWER_WAIT] for the answer and [recordingLimit] for the whole request. Fails as
+@@ -195,7 +232,7 @@ class SelfHostedTranscriptionService(
+     suspend fun transcribeRecording(pcm16: ByteArray, sampleRate: Int): String {
+         val url = configuredUrl() ?: throw TranscriptionException.TranscriptionServiceUnavailable(MODEL)
+         if (pcm16.isEmpty()) throw TranscriptionException.NoSpeechDetected("No audio data received", MODEL)
+-        val wav = wavOf(pcm16, sampleRate)
++        val wav = AudioUpload(wavOf(pcm16, sampleRate), "recording.wav", "audio/wav")
+         if (!allowedOnCurrentNetwork()) throw TranscriptionException.ServerNotAllowedOnNetwork(MODEL)
+         val wifiOnly = !config.serverOnMobileData
+         val language = normalizeSpokenLanguage(config.spokenLanguage)
+@@ -203,7 +240,7 @@ class SelfHostedTranscriptionService(
+         val reply = try {
+             // Null only when this limit's own timer ran out (kotlinx.coroutines 1.11.0, Timeout.kt, withTimeoutOrNull).
+             withTimeoutOrNull(recordingLimit) {
+-                post(recordingClients.clientFor(url, wifiOnly), url, wav, config.serverModel, store.tokenFor(serverHostPort(url)), language, wifiOnly, "recording.wav")
++                post(recordingClients.clientFor(url, wifiOnly), url, wav, config.serverModel, store.tokenFor(serverHostPort(url)), language, wifiOnly)
+             } ?: run {
+                 // A caller's cancel that came as the limit ran out stays a cancel.
+                 currentCoroutineContext().ensureActive()
+@@ -239,7 +276,7 @@ class SelfHostedTranscriptionService(
+         val hostPort = serverHostPort(url) ?: throw TranscriptionException.TranscriptionServiceUnavailable(MODEL)
+         val client = clientFactory.create(hostPort, { store.pinnedFingerprint(hostPort) }, wifiOnly = false, DICTATION_ANSWER_WAIT)
+         return try {
+-            val wav = wavOf(ByteArray(TEST_SAMPLE_RATE * 2), TEST_SAMPLE_RATE)
++            val wav = AudioUpload(wavOf(ByteArray(TEST_SAMPLE_RATE * 2), TEST_SAMPLE_RATE), "dictation.wav", "audio/wav")
+             post(client, url, wav, model, token, language = null, wifiOnly = false).status.value
+         } finally {
+             client.close()
+@@ -256,19 +293,18 @@ class SelfHostedTranscriptionService(
+     private suspend fun post(
+         client: HttpClient,
+         url: String,
+-        wav: ByteArray,
++        upload: AudioUpload,
+         model: String?,
+         token: String?,
+         language: String?,
+         wifiOnly: Boolean,
+-        fileName: String = "dictation.wav",
+     ): ServerReply {
+         val parts = formData {
+             append(
+-                "file", wav,
++                "file", upload.bytes,
+                 Headers.build {
+-                    append(HttpHeaders.ContentType, "audio/wav")
+-                    append(HttpHeaders.ContentDisposition, "filename=\"$fileName\"")
++                    append(HttpHeaders.ContentType, upload.contentType)
++                    append(HttpHeaders.ContentDisposition, "filename=\"${upload.fileName}\"")
+                 },
+             )
+             append("response_format", "json")
+-- 
+2.55.0
+

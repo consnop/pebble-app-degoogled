@@ -1,0 +1,353 @@
+From 0af027d812a96481412237aa2aa57341c223fa6e Mon Sep 17 00:00:00 2001
+From: consnop <consnop@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 20:49:25 +0100
+Subject: [PATCH 7/8] Keep the phone awake while the watch waits for a
+ dictation
+
+With the screen off, the phone suspended its CPU a few seconds after the
+watch stopped streaming audio, while the transcription request was still
+going. A suspended phone sends and receives nothing, so the request
+stalled, and the session deadline (monotonic time, which stops in
+suspend) let the watch's wall clock run out first. Logs from two failed
+dictations: 18.0 s and 15.4 s of wall time against resultAfterMs 10023
+and 10014, with batterystats showing 8.0 s and 5.4 s of CPU suspend in
+between.
+
+The session coordinator now holds a partial wake lock
+("gravel:dictation") from the end of the recording until the answer or
+the failure is sent, at most the deadline plus five seconds. It covers
+every provider, since the coordinator owns the watch's deadline. Only
+Android registers a lock; other platforms hold nothing.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../src/androidMain/AndroidManifest.xml       |  3 +
+ .../gravel/power/AndroidCpuWakeLock.kt        | 21 +++++++
+ .../di/LibPebbleModule.android.kt             |  3 +
+ .../anopticlabs/gravel/power/CpuWakeLock.kt   | 18 ++++++
+ .../audio/VoiceSessionCoordinator.kt          | 32 +++++++---
+ .../audio/VoiceSessionManager.kt              |  3 +
+ .../libpebblecommon/di/LibPebbleModule.kt     |  6 +-
+ .../audio/VoiceSessionCoordinatorTest.kt      | 63 +++++++++++++++++++
+ 8 files changed, 139 insertions(+), 10 deletions(-)
+ create mode 100644 libpebble3/src/androidMain/kotlin/com/anopticlabs/gravel/power/AndroidCpuWakeLock.kt
+ create mode 100644 libpebble3/src/commonMain/kotlin/com/anopticlabs/gravel/power/CpuWakeLock.kt
+
+diff --git a/libpebble3/src/androidMain/AndroidManifest.xml b/libpebble3/src/androidMain/AndroidManifest.xml
+index 93454fa8..d2d83398 100644
+--- a/libpebble3/src/androidMain/AndroidManifest.xml
++++ b/libpebble3/src/androidMain/AndroidManifest.xml
+@@ -24,6 +24,9 @@
+     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+     <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
+ 
++    <!-- Gravel: keeps the CPU running while the watch waits for a dictation answer. -->
++    <uses-permission android:name="android.permission.WAKE_LOCK" />
++
+     <uses-permission android:name="android.permission.REQUEST_COMPANION_RUN_IN_BACKGROUND" />
+     <uses-permission android:name="android.permission.REQUEST_COMPANION_USE_DATA_IN_BACKGROUND" />
+     <uses-permission android:name="android.permission.REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND" />
+diff --git a/libpebble3/src/androidMain/kotlin/com/anopticlabs/gravel/power/AndroidCpuWakeLock.kt b/libpebble3/src/androidMain/kotlin/com/anopticlabs/gravel/power/AndroidCpuWakeLock.kt
+new file mode 100644
+index 00000000..bcb3a914
+--- /dev/null
++++ b/libpebble3/src/androidMain/kotlin/com/anopticlabs/gravel/power/AndroidCpuWakeLock.kt
+@@ -0,0 +1,21 @@
++package com.anopticlabs.gravel.power
++
++import android.content.Context
++import android.os.PowerManager
++import kotlin.time.Duration
++
++/** [CpuWakeLock] as a partial wake lock named [tag], one per [holding] call. */
++class AndroidCpuWakeLock(context: Context, private val tag: String) : CpuWakeLock {
++    private val power = context.getSystemService(PowerManager::class.java)
++
++    override suspend fun <T> holding(timeout: Duration, block: suspend () -> T): T {
++        // Not reference counted: releasing a lock its timeout already released would otherwise throw.
++        val lock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, tag).apply { setReferenceCounted(false) }
++        lock.acquire(timeout.inWholeMilliseconds)
++        try {
++            return block()
++        } finally {
++            lock.release()
++        }
++    }
++}
+diff --git a/libpebble3/src/androidMain/kotlin/io/rebble/libpebblecommon/di/LibPebbleModule.android.kt b/libpebble3/src/androidMain/kotlin/io/rebble/libpebblecommon/di/LibPebbleModule.android.kt
+index 8fdf397b..7338a5d6 100644
+--- a/libpebble3/src/androidMain/kotlin/io/rebble/libpebblecommon/di/LibPebbleModule.android.kt
++++ b/libpebble3/src/androidMain/kotlin/io/rebble/libpebblecommon/di/LibPebbleModule.android.kt
+@@ -1,6 +1,8 @@
+ package io.rebble.libpebblecommon.di
+ 
+ import android.app.Application
++import com.anopticlabs.gravel.power.AndroidCpuWakeLock
++import com.anopticlabs.gravel.power.CpuWakeLock
+ import io.rebble.libpebblecommon.calendar.AndroidCalendarActionHandler
+ import io.rebble.libpebblecommon.calendar.AndroidSystemCalendar
+ import io.rebble.libpebblecommon.calendar.PlatformCalendarActionHandler
+@@ -78,6 +80,7 @@ actual val platformModule: Module = module {
+     singleOf(::AndroidPackageChangedReceiver)
+     singleOf(::OtherPebbleAndroidApps) bind OtherPebbleApps::class
+     singleOf(::AndroidSystemContacts) bind SystemContacts::class
++    single<CpuWakeLock> { AndroidCpuWakeLock(get<AppContext>().context, "gravel:dictation") }
+     singleOf(::AndroidPhoneReceiver) bind LegacyPhoneReceiver::class
+     singleOf(::NotificationCallDetector)
+     single { get<AppContext>().context }
+diff --git a/libpebble3/src/commonMain/kotlin/com/anopticlabs/gravel/power/CpuWakeLock.kt b/libpebble3/src/commonMain/kotlin/com/anopticlabs/gravel/power/CpuWakeLock.kt
+new file mode 100644
+index 00000000..0037588e
+--- /dev/null
++++ b/libpebble3/src/commonMain/kotlin/com/anopticlabs/gravel/power/CpuWakeLock.kt
+@@ -0,0 +1,18 @@
++package com.anopticlabs.gravel.power
++
++import kotlin.time.Duration
++
++/**
++ * Keeps the phone's CPU running through work the watch is waiting on. With the screen off,
++ * Android suspends the CPU as soon as nothing holds it awake, and a suspended phone makes no
++ * progress on a network request while the watch's own clock keeps running.
++ */
++interface CpuWakeLock {
++    /** Runs [block] with the CPU held awake until it returns, or for at most [timeout]. */
++    suspend fun <T> holding(timeout: Duration, block: suspend () -> T): T
++
++    /** Holds nothing: for platforms without CPU suspend, and tests. */
++    object None : CpuWakeLock {
++        override suspend fun <T> holding(timeout: Duration, block: suspend () -> T): T = block()
++    }
++}
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/audio/VoiceSessionCoordinator.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/audio/VoiceSessionCoordinator.kt
+index 25cca3dc..cb71af06 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/audio/VoiceSessionCoordinator.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/audio/VoiceSessionCoordinator.kt
+@@ -2,6 +2,7 @@ package io.rebble.libpebblecommon.connection.endpointmanager.audio
+ 
+ import co.touchlab.kermit.Logger
+ import com.anopticlabs.gravel.link.LinkPace
++import com.anopticlabs.gravel.power.CpuWakeLock
+ import com.anopticlabs.gravel.watchapp.WatchAppCaptures
+ import io.rebble.libpebblecommon.SystemAppIDs
+ import io.rebble.libpebblecommon.packets.Result
+@@ -78,6 +79,10 @@ import kotlin.uuid.Uuid
+  * provider, under the same bound, deadline and supersede rules, skips the
+  * provider's readiness check, and has its setup reply held for the fast
+  * link ([awaitFastLink]).
++ *
++ * Gravel: from the end of the recording until the answer or the failure
++ * is sent, [wakeLock] keeps the phone's CPU running, so a suspended phone
++ * cannot stall the decode's network request while the watch waits.
+  */
+ internal class VoiceSessionCoordinator(
+     private val scope: CoroutineScope,
+@@ -93,6 +98,7 @@ internal class VoiceSessionCoordinator(
+     private val linkPace: StateFlow<LinkPace> = MutableStateFlow(LinkPace.Unknown),
+     private val requestFastLink: () -> Unit = {},
+     private val languageUpdates: Flow<VoiceService.LanguageUpdate> = emptyFlow(),
++    private val wakeLock: CpuWakeLock = CpuWakeLock.None,
+ ) {
+     companion object {
+         private val logger = Logger.withTag("VoiceSession")
+@@ -112,6 +118,9 @@ internal class VoiceSessionCoordinator(
+          * peripheral latency 30).
+          */
+         val FAST_LINK_WAIT = 6.seconds
++
++        /** Past the deadline, the most the wake lock stays held for sending the answer. */
++        val ANSWER_SEND_ALLOWANCE = 5.seconds
+     }
+ 
+     /** Collects setup requests for the life of [scope]; one job per session, each superseding the last. */
+@@ -209,19 +218,24 @@ internal class VoiceSessionCoordinator(
+                     end(TranscriptionResult.Failed)
+                     return@coroutineScope
+                 }
+-                val result = withTimeoutOrNull(deadline) { transcription.await() }?.boundedForProtocol()
++                val result = wakeLock.holding(deadline + ANSWER_SEND_ALLOWANCE) {
++                    val answer = withTimeoutOrNull(deadline) { transcription.await() }?.boundedForProtocol()
++                    if (answer != null) {
++                        logger.i { "Voice session ${request.sessionId} completed with result: ${describe(answer)}" }
++                        sendDictationResult(sessionId, answer, request.appUuid)
++                    } else {
++                        // Lost: the watch is told now, one margin before its own clock runs
++                        // out. The decode keeps running so the speed record sees its real
++                        // duration; its result is only logged, without the wake lock.
++                        logger.w { "Voice session ${request.sessionId} missed the ${deadline} deadline; reporting failure and keeping the decode" }
++                        sendDictationResult(sessionId, TranscriptionResult.Failed, request.appUuid)
++                    }
++                    answer
++                }
+                 if (result != null) {
+-                    logger.i { "Voice session ${request.sessionId} completed with result: ${describe(result)}" }
+-                    sendDictationResult(sessionId, result, request.appUuid)
+                     end(result)
+                     return@coroutineScope
+                 }
+-
+-                // Lost: the watch is told now, one margin before its own clock runs
+-                // out. The decode keeps running so the speed record sees its real
+-                // duration; its result is only logged.
+-                logger.w { "Voice session ${request.sessionId} missed the ${deadline} deadline; reporting failure and keeping the decode" }
+-                sendDictationResult(sessionId, TranscriptionResult.Failed, request.appUuid)
+                 end(TranscriptionResult.Failed)
+                 val late = transcription.await()
+                 logger.i { "Lost voice session ${request.sessionId} finished late with ${describe(late)}" }
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/audio/VoiceSessionManager.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/audio/VoiceSessionManager.kt
+index 96c96998..f44b1111 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/audio/VoiceSessionManager.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/audio/VoiceSessionManager.kt
+@@ -1,6 +1,7 @@
+ package io.rebble.libpebblecommon.connection.endpointmanager.audio
+ 
+ import com.anopticlabs.gravel.link.WatchLinkPace
++import com.anopticlabs.gravel.power.CpuWakeLock
+ import com.anopticlabs.gravel.watchapp.InjectedWatchAppCaptures
+ import io.rebble.libpebblecommon.di.ConnectionCoroutineScope
+ import io.rebble.libpebblecommon.packets.DictationResult
+@@ -38,6 +39,7 @@ class VoiceSessionManager(
+     private val transcriptionProvider: TranscriptionProvider,
+     private val watchAppCaptures: InjectedWatchAppCaptures,
+     private val linkPace: WatchLinkPace,
++    private val wakeLock: CpuWakeLock,
+ ) {
+     private val _currentSession = MutableStateFlow<CurrentSession?>(null)
+     val currentSession = _currentSession.asStateFlow()
+@@ -124,6 +126,7 @@ class VoiceSessionManager(
+         linkPace = linkPace.pace,
+         requestFastLink = linkPace::requestFast,
+         languageUpdates = voiceService.languageUpdates,
++        wakeLock = wakeLock,
+         onSessionStarted = { request ->
+             _currentSession.value = CurrentSession(request, CompletableDeferred())
+         },
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/di/LibPebbleModule.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/di/LibPebbleModule.kt
+index f67ddec5..9cdf6ece 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/di/LibPebbleModule.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/di/LibPebbleModule.kt
+@@ -2,6 +2,7 @@ package io.rebble.libpebblecommon.di
+ 
+ import co.touchlab.kermit.Logger
+ import com.anopticlabs.gravel.link.WatchLinkPace
++import com.anopticlabs.gravel.power.CpuWakeLock
+ import com.anopticlabs.gravel.pkjs.NetworkDenyEnforcement
+ import com.anopticlabs.gravel.watchapp.InjectedWatchAppCaptures
+ import com.russhwolf.settings.Settings
+@@ -586,7 +587,10 @@ fun initKoin(
+                             scope = get(),
+                         )
+                     }
+-                    scopedOf(::VoiceSessionManager)
++                    scoped {
++                        // Gravel: only Android registers a wake lock; other platforms hold nothing.
++                        VoiceSessionManager(get(), get(), get(), get(), get(), get(), getOrNull<CpuWakeLock>() ?: CpuWakeLock.None)
++                    }
+ 
+ 
+                     // TODO we ccoouulllddd scope this further to inject more things that we still
+diff --git a/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/audio/VoiceSessionCoordinatorTest.kt b/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/audio/VoiceSessionCoordinatorTest.kt
+index 640970c6..69014d77 100644
+--- a/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/audio/VoiceSessionCoordinatorTest.kt
++++ b/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/audio/VoiceSessionCoordinatorTest.kt
+@@ -1,6 +1,7 @@
+ package io.rebble.libpebblecommon.connection.endpointmanager.audio
+ 
+ import com.anopticlabs.gravel.link.LinkPace
++import com.anopticlabs.gravel.power.CpuWakeLock
+ import com.anopticlabs.gravel.watchapp.WatchAppCaptures
+ import io.rebble.libpebblecommon.packets.Result
+ import io.rebble.libpebblecommon.packets.SessionType
+@@ -26,6 +27,7 @@ import kotlinx.coroutines.test.runTest
+ import kotlin.test.Test
+ import kotlin.test.assertEquals
+ import kotlin.test.assertTrue
++import kotlin.time.Duration
+ import kotlin.time.Duration.Companion.milliseconds
+ import kotlin.time.Duration.Companion.seconds
+ import kotlin.uuid.Uuid
+@@ -110,6 +112,22 @@ class VoiceSessionCoordinatorTest {
+             }
+         }
+ 
++        /** Wake lock holds, each as "hold@n" or "release@n" with n the number of effects logged by then. */
++        val wake = mutableListOf<String>()
++        val holdTimeouts = mutableListOf<Duration>()
++
++        private val wakeLock = object : CpuWakeLock {
++            override suspend fun <T> holding(timeout: Duration, block: suspend () -> T): T {
++                holdTimeouts += timeout
++                wake += "hold@${log.size}"
++                try {
++                    return block()
++                } finally {
++                    wake += "release@${log.size}"
++                }
++            }
++        }
++
+         /** Frame counts the capture handler read, each with the answer the test completes. */
+         val captures = mutableListOf<Pair<Int, CompletableDeferred<String>>>()
+ 
+@@ -136,6 +154,7 @@ class VoiceSessionCoordinatorTest {
+             linkPace = pace,
+             requestFastLink = { fastLinkRequests++ },
+             languageUpdates = languageUpdates,
++            wakeLock = wakeLock,
+         )
+ 
+         private fun describe(result: TranscriptionResult) = when (result) {
+@@ -267,6 +286,50 @@ class VoiceSessionCoordinatorTest {
+         assertEquals(2, h.log.size, "a late result is not sent to the lost session")
+     }
+ 
++    @Test
++    fun theCpuIsHeldFromTheEndOfTheRecordingUntilTheAnswerIsSent() = runTest {
++        val h = harness()
++        h.setupRequests.emit(request(1))
++        runCurrent()
++        h.frame(1u); runCurrent()
++        assertTrue(h.wake.isEmpty(), "the recording's own traffic keeps the phone awake")
++        h.endRecording(1u); runCurrent()
++        assertEquals(listOf("hold@1"), h.wake)
++
++        advanceTimeBy(8.seconds)
++        h.calls.single().second.complete(TranscriptionResult.Success(words))
++        runCurrent()
++        assertEquals(listOf("hold@1", "release@2"), h.wake, "released once the answer is sent")
++        assertEquals("result:1:success(take out)", h.log.last())
++        assertTrue(h.holdTimeouts.single() > 14.seconds, "the backstop outlasts the deadline")
++    }
++
++    @Test
++    fun theCpuIsReleasedWithTheFailureAtTheDeadlineWhileTheDecodeRunsOn() = runTest {
++        val h = harness()
++        h.setupRequests.emit(request(1))
++        runCurrent()
++        h.endRecording(1u); runCurrent()
++        advanceTimeBy(15.seconds); runCurrent()
++        assertEquals("result:1:failed", h.log.last())
++        assertEquals(listOf("hold@1", "release@2"), h.wake)
++        assertTrue(h.cancelled.isEmpty(), "the decode keeps running")
++    }
++
++    @Test
++    fun aSupersededSessionReleasesTheCpu() = runTest {
++        val h = harness()
++        h.setupRequests.emit(request(1))
++        runCurrent()
++        h.endRecording(1u); runCurrent()
++        advanceTimeBy(2.seconds)
++        h.setupRequests.emit(request(2))
++        runCurrent()
++        assertEquals("hold@1", h.wake.first())
++        assertTrue(h.wake.size == 2 && h.wake[1].startsWith("release@"), h.wake.toString())
++        assertTrue(h.log.none { it.startsWith("result:1:") })
++    }
++
+     @Test
+     fun aResultAfterTheSetupClockButInsideTheRecordingClockIsDelivered() = runTest {
+         val h = harness()
+-- 
+2.55.0
+

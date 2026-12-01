@@ -1,7 +1,7 @@
 From cd969f8130fcc322dcb82d16af0fe60b2a28f90a Mon Sep 17 00:00:00 2001
 From: consnop <consnop@users.noreply.github.com>
 Date: Tue, 10 Nov 2026 15:42:44 +0100
-Subject: [PATCH 5/6] Show only the patched build in the firmware picker on
+Subject: [PATCH 5/8] Show only the patched build in the firmware picker on
  patched boards
 
 The "Choose a PebbleOS build" picker still listed Core's releases through
