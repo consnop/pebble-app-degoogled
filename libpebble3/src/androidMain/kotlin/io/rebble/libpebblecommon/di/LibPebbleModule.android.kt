@@ -1,6 +1,8 @@
 package io.rebble.libpebblecommon.di
 
 import android.app.Application
+import com.anopticlabs.gravel.power.AndroidCpuWakeLock
+import com.anopticlabs.gravel.power.CpuWakeLock
 import io.rebble.libpebblecommon.calendar.AndroidCalendarActionHandler
 import io.rebble.libpebblecommon.calendar.AndroidSystemCalendar
 import io.rebble.libpebblecommon.calendar.PlatformCalendarActionHandler
@@ -78,6 +80,7 @@ actual val platformModule: Module = module {
     singleOf(::AndroidPackageChangedReceiver)
     singleOf(::OtherPebbleAndroidApps) bind OtherPebbleApps::class
     singleOf(::AndroidSystemContacts) bind SystemContacts::class
+    single<CpuWakeLock> { AndroidCpuWakeLock(get<AppContext>().context, "gravel:dictation") }
     singleOf(::AndroidPhoneReceiver) bind LegacyPhoneReceiver::class
     singleOf(::NotificationCallDetector)
     single { get<AppContext>().context }

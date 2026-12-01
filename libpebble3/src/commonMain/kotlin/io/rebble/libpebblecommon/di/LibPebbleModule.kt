@@ -3,6 +3,7 @@ package io.rebble.libpebblecommon.di
 import co.touchlab.kermit.Logger
 import com.anopticlabs.gravel.link.WatchLinkPace
 import com.anopticlabs.gravel.locker.PbwDownloadGate
+import com.anopticlabs.gravel.power.CpuWakeLock
 import com.anopticlabs.gravel.pkjs.NetworkDenyEnforcement
 import com.anopticlabs.gravel.watchapp.InjectedWatchAppCaptures
 import com.russhwolf.settings.Settings
@@ -589,7 +590,10 @@ fun initKoin(
                             scope = get(),
                         )
                     }
-                    scopedOf(::VoiceSessionManager)
+                    scoped {
+                        // Gravel: only Android registers a wake lock; other platforms hold nothing.
+                        VoiceSessionManager(get(), get(), get(), get(), get(), get(), getOrNull<CpuWakeLock>() ?: CpuWakeLock.None)
+                    }
 
 
                     // TODO we ccoouulllddd scope this further to inject more things that we still

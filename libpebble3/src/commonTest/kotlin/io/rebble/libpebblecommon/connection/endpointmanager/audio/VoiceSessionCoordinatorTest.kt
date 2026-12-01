@@ -1,6 +1,7 @@
 package io.rebble.libpebblecommon.connection.endpointmanager.audio
 
 import com.anopticlabs.gravel.link.LinkPace
+import com.anopticlabs.gravel.power.CpuWakeLock
 import com.anopticlabs.gravel.watchapp.WatchAppCaptures
 import io.rebble.libpebblecommon.packets.Result
 import io.rebble.libpebblecommon.packets.SessionType
@@ -26,6 +27,7 @@ import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.uuid.Uuid
@@ -110,6 +112,22 @@ class VoiceSessionCoordinatorTest {
             }
         }
 
+        /** Wake lock holds, each as "hold@n" or "release@n" with n the number of effects logged by then. */
+        val wake = mutableListOf<String>()
+        val holdTimeouts = mutableListOf<Duration>()
+
+        private val wakeLock = object : CpuWakeLock {
+            override suspend fun <T> holding(timeout: Duration, block: suspend () -> T): T {
+                holdTimeouts += timeout
+                wake += "hold@${log.size}"
+                try {
+                    return block()
+                } finally {
+                    wake += "release@${log.size}"
+                }
+            }
+        }
+
         /** Frame counts the capture handler read, each with the answer the test completes. */
         val captures = mutableListOf<Pair<Int, CompletableDeferred<String>>>()
 
@@ -136,6 +154,7 @@ class VoiceSessionCoordinatorTest {
             linkPace = pace,
             requestFastLink = { fastLinkRequests++ },
             languageUpdates = languageUpdates,
+            wakeLock = wakeLock,
         )
 
         private fun describe(result: TranscriptionResult) = when (result) {
@@ -265,6 +284,50 @@ class VoiceSessionCoordinatorTest {
         h.calls.single().second.complete(TranscriptionResult.Success(words))
         runCurrent()
         assertEquals(2, h.log.size, "a late result is not sent to the lost session")
+    }
+
+    @Test
+    fun theCpuIsHeldFromTheEndOfTheRecordingUntilTheAnswerIsSent() = runTest {
+        val h = harness()
+        h.setupRequests.emit(request(1))
+        runCurrent()
+        h.frame(1u); runCurrent()
+        assertTrue(h.wake.isEmpty(), "the recording's own traffic keeps the phone awake")
+        h.endRecording(1u); runCurrent()
+        assertEquals(listOf("hold@1"), h.wake)
+
+        advanceTimeBy(8.seconds)
+        h.calls.single().second.complete(TranscriptionResult.Success(words))
+        runCurrent()
+        assertEquals(listOf("hold@1", "release@2"), h.wake, "released once the answer is sent")
+        assertEquals("result:1:success(take out)", h.log.last())
+        assertTrue(h.holdTimeouts.single() > 14.seconds, "the backstop outlasts the deadline")
+    }
+
+    @Test
+    fun theCpuIsReleasedWithTheFailureAtTheDeadlineWhileTheDecodeRunsOn() = runTest {
+        val h = harness()
+        h.setupRequests.emit(request(1))
+        runCurrent()
+        h.endRecording(1u); runCurrent()
+        advanceTimeBy(15.seconds); runCurrent()
+        assertEquals("result:1:failed", h.log.last())
+        assertEquals(listOf("hold@1", "release@2"), h.wake)
+        assertTrue(h.cancelled.isEmpty(), "the decode keeps running")
+    }
+
+    @Test
+    fun aSupersededSessionReleasesTheCpu() = runTest {
+        val h = harness()
+        h.setupRequests.emit(request(1))
+        runCurrent()
+        h.endRecording(1u); runCurrent()
+        advanceTimeBy(2.seconds)
+        h.setupRequests.emit(request(2))
+        runCurrent()
+        assertEquals("hold@1", h.wake.first())
+        assertTrue(h.wake.size == 2 && h.wake[1].startsWith("release@"), h.wake.toString())
+        assertTrue(h.log.none { it.startsWith("result:1:") })
     }
 
     @Test
