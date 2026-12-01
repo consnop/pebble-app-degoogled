@@ -12,6 +12,8 @@ import com.anopticlabs.gravel.pkjs.NetworkDenyEnforcement
 import com.anopticlabs.gravel.pkjs.udpFilterEnforcement
 import com.anopticlabs.gravel.pkjs.webViewMajorVersion
 import com.anopticlabs.gravel.socketfilter.UdpSocketFilter
+import com.anopticlabs.gravel.transcription.AacDictationCompressor
+import com.anopticlabs.gravel.transcription.DictationAudioCompressor
 import coredevices.analytics.createAndroidAnalytics
 import coredevices.coreapp.PebbleBackgroundManager
 import coredevices.coreapp.appVersionName
@@ -85,6 +87,7 @@ val androidDefaultModule = module {
     singleOf(::AndroidCompanionDevice) bind CompanionDevice::class
     singleOf(::AndroidUnmeteredWifi) bind UnmeteredWifi::class
     single<SelfHostedClientFactory> { AndroidSelfHostedClientFactory(get<AndroidUnmeteredWifi>()::binding) }
+    single<DictationAudioCompressor> { AacDictationCompressor(androidContext().cacheDir) }
     // Fork: Play in-app updates removed; see NoOpAppUpdate.
     singleOf(::NoOpAppUpdate) bind AppUpdate::class
     single {
