@@ -3,6 +3,7 @@ package coredevices.util.transcription
 import co.touchlab.kermit.Logger
 import com.anopticlabs.gravel.transcription.AudioUpload
 import com.anopticlabs.gravel.transcription.DictationAudioCompressor
+import com.anopticlabs.gravel.transcription.levelDictation
 import com.anopticlabs.gravel.network.NotOnAllowedNetworkException
 import com.anopticlabs.gravel.network.UnmeteredWifi
 import com.anopticlabs.gravel.network.readBody
@@ -189,7 +190,7 @@ class SelfHostedTranscriptionService(
         val buffer = Buffer()
         frames.collect { buffer.write(it) }
         if (buffer.size == 0L) throw TranscriptionException.NoSpeechDetected("No audio data received", MODEL)
-        val pcm = buffer.readByteArray()
+        val pcm = levelDictation(buffer.readByteArray(), sampleRate)
         if (!allowedOnCurrentNetwork()) throw TranscriptionException.ServerNotAllowedOnNetwork(MODEL)
         val wifiOnly = !config.serverOnMobileData
         val client = dictationClients.clientFor(url, wifiOnly)
