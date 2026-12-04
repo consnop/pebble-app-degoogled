@@ -1,0 +1,229 @@
+From f80950e233c957878def8e7b7404327dd3fce838 Mon Sep 17 00:00:00 2001
+From: consnop <consnop@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 12:34:04 +0100
+Subject: [PATCH] Trim and level watch dictation before sending it to the
+ server
+
+Recordings from a Pebble Time 2 open with a ~70 ms burst at about
+-12 dBFS (the same shape every time, so the mic settling rather than a
+touch) and end with the stop button's 10-20 ms click, while the speech
+itself sits around -40 dBFS. A recognizer that normalizes by peak or by
+whole-clip power then sees the speech 10-25 dB quieter than it is.
+
+The self-hosted path now cuts 120 ms off the start and 60 ms off the end
+(not for recordings under about half a second) and raises the level so the
+loud 20 ms frames (90th percentile) reach -20 dBFS, by at most 20x. Taps
+during the recording would clip at that gain, so samples past half of full
+scale go through a tanh soft limiter. Measured on eight recordings: the
+gain comes out at +19 to +25 dB, and two of them have taps that clip
+without the limiter. The WAV fallback gets the same audio.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../SelfHostedTranscriptionServiceTest.kt     |  3 +-
+ .../gravel/transcription/DictationLevel.kt    | 64 ++++++++++++++
+ .../SelfHostedTranscriptionService.kt         |  3 +-
+ .../transcription/DictationLevelTest.kt       | 85 +++++++++++++++++++
+ 4 files changed, 153 insertions(+), 2 deletions(-)
+ create mode 100644 util/src/commonMain/kotlin/com/anopticlabs/gravel/transcription/DictationLevel.kt
+ create mode 100644 util/src/commonTest/kotlin/com/anopticlabs/gravel/transcription/DictationLevelTest.kt
+
+diff --git a/util/src/androidHostTest/kotlin/coredevices/util/transcription/SelfHostedTranscriptionServiceTest.kt b/util/src/androidHostTest/kotlin/coredevices/util/transcription/SelfHostedTranscriptionServiceTest.kt
+index 778b9811..ad1957d1 100644
+--- a/util/src/androidHostTest/kotlin/coredevices/util/transcription/SelfHostedTranscriptionServiceTest.kt
++++ b/util/src/androidHostTest/kotlin/coredevices/util/transcription/SelfHostedTranscriptionServiceTest.kt
+@@ -215,7 +215,8 @@ class SelfHostedTranscriptionServiceTest {
+         val compressor = FakeCompressor()
+         val h = Harness(model = "elevenlabs/scribe-v2", token = "tok-123", compressor = compressor) { respond(jsonOk("hello"), HttpStatusCode.OK) }
+         assertEquals("hello", h.transcribe(ByteArray(32_000) { 1 }, STTLanguage.Specific(setOf("de"))).text)
+-        assertEquals(listOf(32_000), compressor.pcmSizes, "the compressor gets the PCM without a header")
++        // 1 s of PCM less the 180 ms levelDictation trims off the edges.
++        assertEquals(listOf(26_240), compressor.pcmSizes, "the compressor gets the trimmed PCM without a header")
+         val body = h.bodies.single()
+         assertTrue(body.contains("filename=\"dictation.m4a\"") && body.contains("Content-Type: audio/mp4"), body)
+         assertTrue(body.contains("M4A-MARKER") && !body.contains("RIFF"), body)
+diff --git a/util/src/commonMain/kotlin/com/anopticlabs/gravel/transcription/DictationLevel.kt b/util/src/commonMain/kotlin/com/anopticlabs/gravel/transcription/DictationLevel.kt
+new file mode 100644
+index 00000000..0ada70ae
+--- /dev/null
++++ b/util/src/commonMain/kotlin/com/anopticlabs/gravel/transcription/DictationLevel.kt
+@@ -0,0 +1,64 @@
++package com.anopticlabs.gravel.transcription
++
++import kotlin.math.abs
++import kotlin.math.roundToInt
++import kotlin.math.sqrt
++import kotlin.math.tanh
++
++/**
++ * Gravel: readies a watch dictation (16-bit little-endian mono PCM) for a speech recognizer.
++ * Watch recordings open with a ~70 ms burst while the mic settles and close with the stop
++ * button's click, 20-30 dB above speech at about -40 dBFS. This cuts both off (unless the
++ * recording is too short), raises the level, and soft-limits taps that would clip at that gain.
++ */
++fun levelDictation(pcm: ByteArray, sampleRate: Int): ByteArray {
++    val total = pcm.size / 2
++    val lead = sampleRate * LEAD_MS / 1000
++    val tail = sampleRate * TAIL_MS / 1000
++    val (from, to) = if (total > lead + tail + sampleRate * MIN_KEPT_MS / 1000) lead to total - tail else 0 to total
++    if (to <= from) return pcm
++    val samples = IntArray(to - from) { i ->
++        val o = (from + i) * 2
++        (pcm[o].toInt() and 0xFF) or (pcm[o + 1].toInt() shl 8)
++    }
++    val gain = levelGain(samples, sampleRate)
++    val out = ByteArray(samples.size * 2)
++    for (i in samples.indices) {
++        val v = softLimit(samples[i] * gain / FULL_SCALE)
++        val s = (v * FULL_SCALE).roundToInt().coerceIn(-Short.MAX_VALUE.toInt(), Short.MAX_VALUE.toInt())
++        out[i * 2] = s.toByte()
++        out[i * 2 + 1] = (s shr 8).toByte()
++    }
++    return out
++}
++
++/** The gain that brings the 90th percentile of 20 ms frame RMS levels to [TARGET_RMS], within 1..[MAX_GAIN]. */
++internal fun levelGain(samples: IntArray, sampleRate: Int): Double {
++    val frame = sampleRate / 50
++    if (frame <= 0 || samples.size < frame) return 1.0
++    val levels = DoubleArray(samples.size / frame) { f ->
++        var sum = 0.0
++        for (i in f * frame until (f + 1) * frame) sum += samples[i].toDouble() * samples[i]
++        sqrt(sum / frame)
++    }
++    levels.sort()
++    val loud = levels[(levels.size * 9 / 10).coerceAtMost(levels.size - 1)]
++    if (loud <= 0.0) return 1.0
++    return (TARGET_RMS / loud).coerceIn(1.0, MAX_GAIN)
++}
++
++/** Identity up to [KNEE] of full scale, then bends toward full scale without reaching it. */
++internal fun softLimit(x: Double): Double {
++    val a = abs(x)
++    if (a <= KNEE) return x
++    val bent = KNEE + (1 - KNEE) * tanh((a - KNEE) / (1 - KNEE))
++    return if (x < 0) -bent else bent
++}
++
++private const val LEAD_MS = 120
++private const val TAIL_MS = 60
++private const val MIN_KEPT_MS = 200
++private const val FULL_SCALE = 32768.0
++private const val TARGET_RMS = 3276.8 // -20 dBFS
++private const val MAX_GAIN = 20.0 // +26 dB
++private const val KNEE = 0.5
+diff --git a/util/src/commonMain/kotlin/coredevices/util/transcription/SelfHostedTranscriptionService.kt b/util/src/commonMain/kotlin/coredevices/util/transcription/SelfHostedTranscriptionService.kt
+index 33b45bc0..a49833c4 100644
+--- a/util/src/commonMain/kotlin/coredevices/util/transcription/SelfHostedTranscriptionService.kt
++++ b/util/src/commonMain/kotlin/coredevices/util/transcription/SelfHostedTranscriptionService.kt
+@@ -3,6 +3,7 @@ package coredevices.util.transcription
+ import co.touchlab.kermit.Logger
+ import com.anopticlabs.gravel.transcription.AudioUpload
+ import com.anopticlabs.gravel.transcription.DictationAudioCompressor
++import com.anopticlabs.gravel.transcription.levelDictation
+ import com.anopticlabs.gravel.network.NotOnAllowedNetworkException
+ import com.anopticlabs.gravel.network.UnmeteredWifi
+ import com.anopticlabs.gravel.network.readBody
+@@ -189,7 +190,7 @@ class SelfHostedTranscriptionService(
+         val buffer = Buffer()
+         frames.collect { buffer.write(it) }
+         if (buffer.size == 0L) throw TranscriptionException.NoSpeechDetected("No audio data received", MODEL)
+-        val pcm = buffer.readByteArray()
++        val pcm = levelDictation(buffer.readByteArray(), sampleRate)
+         if (!allowedOnCurrentNetwork()) throw TranscriptionException.ServerNotAllowedOnNetwork(MODEL)
+         val wifiOnly = !config.serverOnMobileData
+         val client = dictationClients.clientFor(url, wifiOnly)
+diff --git a/util/src/commonTest/kotlin/com/anopticlabs/gravel/transcription/DictationLevelTest.kt b/util/src/commonTest/kotlin/com/anopticlabs/gravel/transcription/DictationLevelTest.kt
+new file mode 100644
+index 00000000..5d5cf6b2
+--- /dev/null
++++ b/util/src/commonTest/kotlin/com/anopticlabs/gravel/transcription/DictationLevelTest.kt
+@@ -0,0 +1,85 @@
++package com.anopticlabs.gravel.transcription
++
++import kotlin.math.PI
++import kotlin.math.abs
++import kotlin.math.log10
++import kotlin.math.sin
++import kotlin.math.sqrt
++import kotlin.test.Test
++import kotlin.test.assertContentEquals
++import kotlin.test.assertEquals
++import kotlin.test.assertTrue
++
++class DictationLevelTest {
++    private val rate = 16000
++
++    private fun pcmOf(samples: IntArray): ByteArray = ByteArray(samples.size * 2).also {
++        for (i in samples.indices) {
++            it[i * 2] = samples[i].toByte()
++            it[i * 2 + 1] = (samples[i] shr 8).toByte()
++        }
++    }
++
++    private fun samplesOf(pcm: ByteArray): IntArray = IntArray(pcm.size / 2) { i ->
++        (pcm[i * 2].toInt() and 0xFF) or (pcm[i * 2 + 1].toInt() shl 8)
++    }
++
++    private fun tone(count: Int, amplitude: Double) =
++        IntArray(count) { (amplitude * sin(2 * PI * 440 * it / rate)).toInt() }
++
++    private fun rmsDbfs(samples: IntArray): Double =
++        20 * log10(sqrt(samples.sumOf { it.toDouble() * it } / samples.size) / 32768)
++
++    @Test
++    fun cutsTheStartBurstAndTheStopClick() {
++        val speech = tone(rate, 300.0)
++        val recording = IntArray(rate * 120 / 1000) { 30000 } + speech + IntArray(rate * 60 / 1000) { -30000 }
++        val out = samplesOf(levelDictation(pcmOf(recording), rate))
++        assertEquals(speech.size, out.size)
++        assertTrue(out.all { abs(it) < 30000 }, "the loud edges are gone")
++    }
++
++    @Test
++    fun raisesQuietSpeechToMinusTwentyDbfs() {
++        val out = samplesOf(levelDictation(pcmOf(tone(rate * 2, 400.0)), rate))
++        assertEquals(-20.0, rmsDbfs(out), 0.5)
++    }
++
++    @Test
++    fun capsTheGainForNearSilence() {
++        val out = samplesOf(levelDictation(pcmOf(tone(rate * 2, 10.0)), rate))
++        assertTrue(out.maxOf { abs(it) } <= 10 * 20 + 1, "at most 20x")
++    }
++
++    @Test
++    fun leavesLoudSpeechAlone() {
++        val loud = tone(rate * 2, 8000.0)
++        val out = samplesOf(levelDictation(pcmOf(loud), rate))
++        val trimmed = loud.copyOfRange(rate * 120 / 1000, loud.size - rate * 60 / 1000)
++        assertContentEquals(trimmed, out)
++    }
++
++    @Test
++    fun aTapIsLimitedNotWrapped() {
++        val samples = tone(rate * 2, 400.0)
++        for (i in rate until rate + 200) samples[i] = if (i % 2 == 0) 20000 else -20000
++        val out = samplesOf(levelDictation(pcmOf(samples), rate))
++        val tap = out.copyOfRange(rate - rate * 120 / 1000, rate - rate * 120 / 1000 + 200)
++        assertTrue(tap.all { abs(it) in 16384..32767 }, "squashed toward full scale with signs kept")
++        assertTrue(tap.indices.all { (tap[it] > 0) == (samples[rate + it] > 0) })
++    }
++
++    @Test
++    fun aRecordingTooShortToTrimIsOnlyLeveled() {
++        val short = tone(rate * 300 / 1000, 400.0)
++        assertEquals(short.size, samplesOf(levelDictation(pcmOf(short), rate)).size)
++    }
++
++    @Test
++    fun softLimitIsIdentityBelowTheKneeAndStaysBelowFullScale() {
++        assertEquals(0.3, softLimit(0.3))
++        assertEquals(-0.5, softLimit(-0.5))
++        assertTrue(softLimit(5.0) < 1.0 && softLimit(5.0) > 0.99)
++        assertTrue(softLimit(-5.0) > -1.0)
++    }
++}
+-- 
+2.55.0
+
