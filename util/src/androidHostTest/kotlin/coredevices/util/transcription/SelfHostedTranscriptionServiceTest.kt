@@ -215,7 +215,8 @@ class SelfHostedTranscriptionServiceTest {
         val compressor = FakeCompressor()
         val h = Harness(model = "elevenlabs/scribe-v2", token = "tok-123", compressor = compressor) { respond(jsonOk("hello"), HttpStatusCode.OK) }
         assertEquals("hello", h.transcribe(ByteArray(32_000) { 1 }, STTLanguage.Specific(setOf("de"))).text)
-        assertEquals(listOf(32_000), compressor.pcmSizes, "the compressor gets the PCM without a header")
+        // 1 s of PCM less the 180 ms levelDictation trims off the edges.
+        assertEquals(listOf(26_240), compressor.pcmSizes, "the compressor gets the trimmed PCM without a header")
         val body = h.bodies.single()
         assertTrue(body.contains("filename=\"dictation.m4a\"") && body.contains("Content-Type: audio/mp4"), body)
         assertTrue(body.contains("M4A-MARKER") && !body.contains("RIFF"), body)
