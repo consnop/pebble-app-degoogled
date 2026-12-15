@@ -165,9 +165,17 @@ jobs:
             echo
             echo '```'; cat dl/badging.txt; echo '```'
           } > notes.md
-          gh release delete "$RELEASE" -R "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
-          gh release create "$RELEASE" dl/out/*.apk -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "$RELEASE (unsigned)" --notes-file notes.md
+          # Asset uploads sometimes time out (HTTP 408 in the firmware pipeline, 2026-12-14): start over a few times.
+          for attempt in 1 2 3 4; do
+            gh release delete "$RELEASE" -R "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+            if gh release create "$RELEASE" dl/out/*.apk -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+                --title "$RELEASE (unsigned)" --notes-file notes.md; then
+              break
+            fi
+            [ "$attempt" -lt 4 ] || exit 1
+            echo "::warning::release upload failed (attempt $attempt), retrying"
+            sleep $((attempt * 30))
+          done
       # A release resolves this tag's pipeline issues (conflicts and build failures).
       - env:
           GH_TOKEN: ${{ github.token }}
