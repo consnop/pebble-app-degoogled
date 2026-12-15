@@ -1,7 +1,7 @@
-From e9beaa1678c4fceff183502cd247018346779f72 Mon Sep 17 00:00:00 2001
+From 637d477499dd0346708fcd1d4cbfddadd765c86f Mon Sep 17 00:00:00 2001
 From: consnop <consnop@users.noreply.github.com>
 Date: Tue, 24 Nov 2026 11:18:30 +0100
-Subject: [PATCH 6/8] Serve the dev connection on loopback only, startable from
+Subject: [PATCH 6/9] Serve the dev connection on loopback only, startable from
  adb
 
 The dev connection server bound 0.0.0.0:9000 with no authentication, so
@@ -35,7 +35,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 libpebble3/src/jvmTest/kotlin/io/rebble/libpebblecommon/connection/devconnection/DevConnectionServerTest.kt
 
 diff --git a/DESIGN_NOTES.md b/DESIGN_NOTES.md
-index e0025a76..79d80ff0 100644
+index b36a0116..7f649e37 100644
 --- a/DESIGN_NOTES.md
 +++ b/DESIGN_NOTES.md
 @@ -21,12 +21,16 @@ The same idea applies to the manifest. Upstream declares four adb-driven
@@ -61,10 +61,10 @@ index e0025a76..79d80ff0 100644
  `androidApp/src/debug/AndroidManifest.xml` and gated on the same
  permission: `SttDebugReceiver` sets the four dictation debug hooks and the
 diff --git a/KNOWN_ISSUES.md b/KNOWN_ISSUES.md
-index f3568652..2d1beee4 100644
+index 7253a666..8001e5da 100644
 --- a/KNOWN_ISSUES.md
 +++ b/KNOWN_ISSUES.md
-@@ -438,26 +438,6 @@ one of the types that `VerifyApkContents` lists, three Java UDP socket
+@@ -449,26 +449,6 @@ one of the types that `VerifyApkContents` lists, three Java UDP socket
  types and `DatagramPacket`, which opens no socket; an app bundle build does
  not run that check.
  
@@ -92,10 +92,10 @@ index f3568652..2d1beee4 100644
  
  **Status: accepted.**
 diff --git a/androidApp/build.gradle.kts b/androidApp/build.gradle.kts
-index 83375fa4..6c5dbb00 100644
+index 09942b78..6c224881 100644
 --- a/androidApp/build.gradle.kts
 +++ b/androidApp/build.gradle.kts
-@@ -256,6 +256,7 @@ val allowedExportedComponents = setOf(
+@@ -262,6 +262,7 @@ val allowedExportedComponents = setOf(
      "service|androidx.work.impl.background.systemjob.SystemJobService|perm=android.permission.BIND_JOB_SERVICE|read=|write=",
      "receiver|androidx.work.impl.diagnostics.DiagnosticsReceiver|perm=android.permission.DUMP|read=|write=",
      "receiver|androidx.profileinstaller.ProfileInstallReceiver|perm=android.permission.DUMP|read=|write=",
@@ -246,7 +246,7 @@ index 00000000..acbd263b
 +    }
 +}
 diff --git a/pebble/src/commonMain/kotlin/coredevices/pebble/ui/WatchSettingsScreen.kt b/pebble/src/commonMain/kotlin/coredevices/pebble/ui/WatchSettingsScreen.kt
-index 31b6ba6e..b63b9a30 100644
+index 7fe0fe53..777494d8 100644
 --- a/pebble/src/commonMain/kotlin/coredevices/pebble/ui/WatchSettingsScreen.kt
 +++ b/pebble/src/commonMain/kotlin/coredevices/pebble/ui/WatchSettingsScreen.kt
 @@ -1857,8 +1857,8 @@ fun rememberSettingsItemsState(navBarNav: NavBarNav?, snackbarDisplay: SnackbarD

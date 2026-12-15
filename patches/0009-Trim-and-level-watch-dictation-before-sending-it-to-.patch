@@ -1,7 +1,7 @@
-From f80950e233c957878def8e7b7404327dd3fce838 Mon Sep 17 00:00:00 2001
+From 743e51c2d7e4042bcacd8d7d8070eb8e2b0d09a0 Mon Sep 17 00:00:00 2001
 From: consnop <consnop@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 12:34:04 +0100
-Subject: [PATCH] Trim and level watch dictation before sending it to the
+Subject: [PATCH 9/9] Trim and level watch dictation before sending it to the
  server
 
 Recordings from a Pebble Time 2 open with a ~70 ms burst at about

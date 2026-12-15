@@ -1,7 +1,7 @@
-From 1d18cfd0f0bc3af1e280f891c4e9d7921edf2963 Mon Sep 17 00:00:00 2001
+From f5eec2cc1eaf5387bcfb97fa0153a46e93f9046f Mon Sep 17 00:00:00 2001
 From: consnop <consnop@users.noreply.github.com>
 Date: Tue, 10 Nov 2026 15:15:47 +0100
-Subject: [PATCH 4/8] Transcribe dictation in the language picked on the watch
+Subject: [PATCH 4/9] Transcribe dictation in the language picked on the watch
 
 consnop's patched PebbleOS lets the dictation screen pick the spoken
 language (SK / EN / DE). It sends the ISO 639-1 code with the session
@@ -470,10 +470,10 @@ index 78b1f15d..394cc5bb 100644
                      dictionaryContext = recentContacts,
                      sampleRate = WATCH_SPEEX_SAMPLE_RATE,
 diff --git a/pebble/src/commonMain/kotlin/coredevices/pebble/services/STTRouter.kt b/pebble/src/commonMain/kotlin/coredevices/pebble/services/STTRouter.kt
-index 0f5275e2..51e41a6f 100644
+index e6cc58ca..ae14d5ef 100644
 --- a/pebble/src/commonMain/kotlin/coredevices/pebble/services/STTRouter.kt
 +++ b/pebble/src/commonMain/kotlin/coredevices/pebble/services/STTRouter.kt
-@@ -51,15 +51,24 @@ class STTRouter(
+@@ -52,15 +52,24 @@ class STTRouter(
          }
      }
  

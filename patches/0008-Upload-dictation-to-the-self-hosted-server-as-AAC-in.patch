@@ -1,7 +1,7 @@
-From 437a26e09c187f6a9f348388bf354b14be958d8d Mon Sep 17 00:00:00 2001
+From a7240225a1a4ccb80343bd8374bce5324760a33c Mon Sep 17 00:00:00 2001
 From: consnop <consnop@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 20:53:05 +0100
-Subject: [PATCH 8/8] Upload dictation to the self-hosted server as AAC instead
+Subject: [PATCH 8/9] Upload dictation to the self-hosted server as AAC instead
  of WAV
 
 The server path sent each dictation as 16 kHz 16-bit WAV, 32 KB per
@@ -57,10 +57,10 @@ index 9a789cad..f4629e54 100644
      singleOf(::NoOpAppUpdate) bind AppUpdate::class
      single {
 diff --git a/composeApp/src/commonMain/kotlin/coredevices/coreapp/di/utilModule.kt b/composeApp/src/commonMain/kotlin/coredevices/coreapp/di/utilModule.kt
-index 0e4c411c..23212bf3 100644
+index d758cd44..c4614b6c 100644
 --- a/composeApp/src/commonMain/kotlin/coredevices/coreapp/di/utilModule.kt
 +++ b/composeApp/src/commonMain/kotlin/coredevices/coreapp/di/utilModule.kt
-@@ -132,7 +132,8 @@ val utilModule = module {
+@@ -159,7 +159,8 @@ val utilModule = module {
      // Fork: the self-hosted transcription server and what it remembers
      // (encrypted bearer token, pinned certificate).
      single { SelfHostedServerStore(get(), get()) }
