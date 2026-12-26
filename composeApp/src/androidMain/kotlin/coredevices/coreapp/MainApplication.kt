@@ -38,6 +38,7 @@ import coredevices.ExperimentalDevices
 import com.anopticlabs.gravel.app.notebookEnginesModule
 import com.anopticlabs.gravel.app.notebookTabModule
 import com.anopticlabs.gravel.app.notebookWatchAppModule
+import com.anopticlabs.gravel.camera.cameraRemoteModule
 import com.anopticlabs.gravel.app.ringClientModule
 import com.anopticlabs.gravel.app.textModelsModule
 import com.anopticlabs.gravel.network.AndroidUnmeteredWifi
@@ -125,6 +126,7 @@ class MainApplication : Application(), SingletonImageLoader.Factory, Configurati
                 notebookEnginesModule,
                 notebookTabModule,
                 notebookWatchAppModule,
+                cameraRemoteModule,
                 ringClientModule,
                 textModelsModule,
             )

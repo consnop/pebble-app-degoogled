@@ -188,6 +188,9 @@ kotlin {
             implementation(libs.coroutines.android)
             implementation(libs.androidx.work)
             implementation(libs.coil.gif)
+            // Gravel: the camera remote takes photos and preview frames with CameraX.
+            implementation(libs.androidx.camera.camera2)
+            implementation(libs.androidx.camera.lifecycle)
         }
         getByName("androidHostTest").dependencies {
             implementation(libs.ktor.client.okhttp)

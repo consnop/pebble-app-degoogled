@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The camera remote's phone screen; the watch shows the preview and takes the photos. -->
+    <string name="camera_remote_screen">Camera remote\n\nThe camera is controlled from your watch. Photos go to DCIM/Camera.\n\nPress Back to close it.</string>
+</resources>

@@ -773,7 +773,13 @@ androidComponents {
             builtHere.set(
                 setOf("libwhisperjni.so", "libwhispercpu.so", "libllmjni.so", "libllmcpu.so", "libgravelsocketfilter.so"),
             )
-            dependencies.set(setOf("libsqliteJni.so", "libspeex_codec.so", "libandroidx.graphics.path.so"))
+            dependencies.set(
+                setOf(
+                    "libsqliteJni.so", "libspeex_codec.so", "libandroidx.graphics.path.so",
+                    // androidx.camera:camera-core, for the camera remote.
+                    "libimage_processing_util_jni.so", "libsurface_util_jni.so",
+                ),
+            )
         }
         variant.artifacts.use(verifyPaths)
             .wiredWith(VerifyNativeLibPaths::nativeLibs)
