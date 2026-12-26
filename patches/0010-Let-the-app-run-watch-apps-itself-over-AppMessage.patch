@@ -1,0 +1,322 @@
+From 7e5a09548dc5830425e1e15bdd0d68d909cc834b Mon Sep 17 00:00:00 2001
+From: consnop <consnop@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 16:38:48 +0100
+Subject: [PATCH 10/11] Let the app run watch apps itself over AppMessage
+
+WatchAppCaptures gives the embedder one watch app's recordings and inbound
+messages, but it holds a single app (the Notebook's) and has no way to send
+to the watch. NativeWatchApp is the general form: while the app with its
+UUID runs on the watch, its run() gets a link that delivers the app's
+messages (each ACKed as it is taken) and sends to it, waiting for the
+watch's ACK. It runs in the session scope, so stopping the app or losing
+the watch cancels it, and like a capture app it gets no PebbleKit JS or
+PebbleKit Android session; PebbleKit Classic start and stop requests for it
+are refused the same way.
+
+LibPebble3.create takes the list; watchModule passes every NativeWatchApp
+the app's Koin modules bind, none so far.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../classic/PebbleKitClassicStartListeners.kt |  4 +-
+ .../gravel/watchapp/WatchAppCaptures.kt       | 64 +++++++++++++++++--
+ .../libpebblecommon/connection/LibPebble.kt   |  5 +-
+ .../CompanionAppLifecycleManager.kt           | 23 +++++++
+ .../gravel/watchapp/WatchAppCapturesTest.kt   | 60 ++++++++++++++++-
+ .../kotlin/coredevices/pebble/watchModule.kt  |  3 +
+ 6 files changed, 149 insertions(+), 10 deletions(-)
+
+diff --git a/libpebble3/src/androidMain/kotlin/io/rebble/libpebblecommon/pebblekit/classic/io/rebble/libpebblecommon/pebblekit/classic/PebbleKitClassicStartListeners.kt b/libpebble3/src/androidMain/kotlin/io/rebble/libpebblecommon/pebblekit/classic/io/rebble/libpebblecommon/pebblekit/classic/PebbleKitClassicStartListeners.kt
+index 9cc18d38f..b2ced303b 100644
+--- a/libpebble3/src/androidMain/kotlin/io/rebble/libpebblecommon/pebblekit/classic/io/rebble/libpebblecommon/pebblekit/classic/PebbleKitClassicStartListeners.kt
++++ b/libpebble3/src/androidMain/kotlin/io/rebble/libpebblecommon/pebblekit/classic/io/rebble/libpebblecommon/pebblekit/classic/PebbleKitClassicStartListeners.kt
+@@ -27,7 +27,7 @@ private val logger = Logger.withTag("PebbleKitClassicStartListeners")
+ 
+ /**
+  * Fork: the exported START/STOP receivers are registered only while classic PebbleKit is on.
+- * Gravel: requests naming a [refused] app, the embedder's capture app, are dropped.
++ * Gravel: requests naming a [refused] app, one the embedder handles itself, are dropped.
+  */
+ class PebbleKitClassicStartListeners(
+     private val classicEnabled: Flow<Boolean>,
+@@ -80,7 +80,7 @@ class PebbleKitClassicStartListeners(
+             launchApp = libPebble::launchApp,
+             stopApp = libPebble::stopApp,
+             scope = coroutineScope,
+-            refused = { uuid -> uuid == watchAppCaptures.captures?.appUuid },
++            refused = watchAppCaptures::claims,
+         )
+ 
+         internal fun classicEnabled(watchConfig: WatchConfigFlow): Flow<Boolean> =
+diff --git a/libpebble3/src/commonMain/kotlin/com/anopticlabs/gravel/watchapp/WatchAppCaptures.kt b/libpebble3/src/commonMain/kotlin/com/anopticlabs/gravel/watchapp/WatchAppCaptures.kt
+index 4ca43cfc2..a11540478 100644
+--- a/libpebble3/src/commonMain/kotlin/com/anopticlabs/gravel/watchapp/WatchAppCaptures.kt
++++ b/libpebble3/src/commonMain/kotlin/com/anopticlabs/gravel/watchapp/WatchAppCaptures.kt
+@@ -6,6 +6,7 @@ import io.rebble.libpebblecommon.services.appmessage.AppMessageDictionary
+ import io.rebble.libpebblecommon.voice.VoiceEncoderInfo
+ import kotlinx.coroutines.CancellationException
+ import kotlinx.coroutines.flow.Flow
++import kotlinx.coroutines.flow.map
+ import kotlin.uuid.Uuid
+ 
+ /**
+@@ -29,21 +30,74 @@ interface WatchAppCaptures {
+     suspend fun onMessage(data: AppMessageDictionary)
+ }
+ 
+-/** The embedder's [WatchAppCaptures], or none. */
+-class InjectedWatchAppCaptures(val captures: WatchAppCaptures?)
++/**
++ * A watch app the embedding app runs itself over AppMessage, in place of any companion app. Like
++ * [WatchAppCaptures], it is routed on [appUuid] alone.
++ */
++interface NativeWatchApp {
++    val appUuid: Uuid
++
++    /** Runs while [appUuid] is the watch's running app; cancelled when the app stops or the watch disconnects. */
++    suspend fun run(link: NativeWatchAppLink)
++}
++
++/** The running [NativeWatchApp]'s AppMessage link. */
++interface NativeWatchAppLink {
++    /**
++     * The app's messages, each ACKed as it is taken. Collect it for as long as [NativeWatchApp.run]
++     * lasts: a message left untaken holds the watch app's outbox until it times out.
++     */
++    val inbound: Flow<AppMessageDictionary>
++
++    /** Sends [data] to the app; true once the watch ACKs it, false on a NACK or a timeout. */
++    suspend fun send(data: AppMessageDictionary): Boolean
++}
++
++/** The embedder's [WatchAppCaptures], or none, and the [NativeWatchApp]s it runs. */
++class InjectedWatchAppCaptures(
++    val captures: WatchAppCaptures?,
++    val nativeApps: List<NativeWatchApp> = emptyList(),
++) {
++    /** Whether the embedder handles [appUuid] itself, so no one else may start a session for it. */
++    fun claims(appUuid: Uuid): Boolean = captures?.appUuid == appUuid || nativeApps.any { it.appUuid == appUuid }
++}
+ 
+ /**
+- * Starts the session of the running app [appUuid]: [relay] for the embedder's capture app, which
+- * gets no companion app and so never reaches its PBW load, else [companions].
++ * Starts the session of the running app [appUuid]: [relay] for the embedder's capture app, [native]
++ * for one of its native apps (neither gets a companion app, so neither reaches its PBW load), else
++ * [companions].
+  */
+ suspend fun startAppSession(
+     appUuid: Uuid,
+     injected: InjectedWatchAppCaptures,
+     relay: suspend (WatchAppCaptures) -> Unit,
++    native: suspend (NativeWatchApp) -> Unit,
+     companions: suspend () -> Unit,
+ ) {
+     val captures = injected.captures?.takeIf { it.appUuid == appUuid }
+-    if (captures != null) relay(captures) else companions()
++    val nativeApp = injected.nativeApps.firstOrNull { it.appUuid == appUuid }
++    when {
++        captures != null -> relay(captures)
++        nativeApp != null -> native(nativeApp)
++        else -> companions()
++    }
++}
++
++/** Runs [app] on one session's [messages], ACKing each as [NativeWatchAppLink.inbound] takes it. */
++suspend fun runNativeWatchApp(
++    app: NativeWatchApp,
++    messages: Flow<AppMessageData>,
++    ack: suspend (transactionId: UByte) -> Unit,
++    sendToWatch: suspend (AppMessageDictionary) -> Boolean,
++) {
++    app.run(object : NativeWatchAppLink {
++        override val inbound: Flow<AppMessageDictionary> = messages.map { message ->
++            ack(message.transactionId)
++            message.data
++        }
++
++        override suspend fun send(data: AppMessageDictionary): Boolean = sendToWatch(data)
++    })
+ }
+ 
+ /**
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/LibPebble.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/LibPebble.kt
+index f9217cdd2..730082394 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/LibPebble.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/LibPebble.kt
+@@ -9,6 +9,7 @@ import com.anopticlabs.gravel.locker.UnboundPbwDownloadGate
+ import com.anopticlabs.gravel.pkjs.UnreportedNetworkDenyEnforcement
+ import com.anopticlabs.gravel.pkjs.NetworkDenyEnforcement
+ import com.anopticlabs.gravel.watchapp.InjectedWatchAppCaptures
++import com.anopticlabs.gravel.watchapp.NativeWatchApp
+ import com.anopticlabs.gravel.watchapp.WatchAppCaptures
+ import io.rebble.libpebblecommon.ErrorTracker
+ import io.rebble.libpebblecommon.Housekeeping
+@@ -561,12 +562,14 @@ class LibPebble3(
+             // Gravel: an embedder that reports nothing gets no PebbleKit JS for network-denied apps.
+             networkDenyEnforcement: NetworkDenyEnforcement = UnreportedNetworkDenyEnforcement,
+             watchAppCaptures: WatchAppCaptures? = null,
++            // Gravel: watch apps the embedder runs itself over AppMessage.
++            nativeWatchApps: List<NativeWatchApp> = emptyList(),
+             // Gravel: see PbwDownloadGate.
+             pbwDownloadGate: PbwDownloadGate = UnboundPbwDownloadGate,
+         ): LibPebble {
+             koin = initKoin(
+                 defaultConfig, webServices, appContext, tokenProvider, proxyTokenProvider, transcriptionProvider,
+-                injectedPKJSHttpInterceptors, networkDenyEnforcement, InjectedWatchAppCaptures(watchAppCaptures),
++                injectedPKJSHttpInterceptors, networkDenyEnforcement, InjectedWatchAppCaptures(watchAppCaptures, nativeWatchApps),
+                 pbwDownloadGate,
+             )
+             // Reads the persisted config (not defaultConfig), but must still precede anything that
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/CompanionAppLifecycleManager.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/CompanionAppLifecycleManager.kt
+index e019f05e2..f213ead5b 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/CompanionAppLifecycleManager.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/CompanionAppLifecycleManager.kt
+@@ -4,8 +4,10 @@ import co.touchlab.kermit.Logger
+ import com.anopticlabs.gravel.pkjs.NetworkDenyEnforcement
+ import com.anopticlabs.gravel.pkjs.shouldRunPkjs
+ import com.anopticlabs.gravel.watchapp.InjectedWatchAppCaptures
++import com.anopticlabs.gravel.watchapp.NativeWatchApp
+ import com.anopticlabs.gravel.watchapp.WatchAppCaptures
+ import com.anopticlabs.gravel.watchapp.relayWatchAppMessages
++import com.anopticlabs.gravel.watchapp.runNativeWatchApp
+ import com.anopticlabs.gravel.watchapp.startAppSession
+ import io.rebble.libpebblecommon.LibPebbleConfigFlow
+ import io.rebble.libpebblecommon.connection.CompanionApp
+@@ -91,6 +93,7 @@ class CompanionAppLifecycleManager(
+                 // Gravel: the embedder's capture app is relayed instead of getting companion apps.
+                 startAppSession(lockerEntry.id, watchAppCaptures,
+                     relay = { relayCaptureApp(lockerEntry, it) },
++                    native = { runNativeApp(lockerEntry, it) },
+                     companions = { handleNewRunningApp(lockerEntry) })
+             }
+         },
+@@ -131,6 +134,26 @@ class CompanionAppLifecycleManager(
+         }
+     }
+ 
++    // Gravel: in the session scope, so stopping the session cancels the app.
++    private fun runNativeApp(lockerEntry: LockerEntry, app: NativeWatchApp) {
++        currentEntry = lockerEntry
++        val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
++            logger.e(throwable) { "Unhandled exception running ${lockerEntry.id}: ${throwable.message}" }
++        }
++        activeAppScope = connectionScope + Job() + CoroutineName("CompanionAppLifecycleManager-${lockerEntry.id}") + exceptionHandler
++        activeAppScope.launch {
++            runNativeWatchApp(
++                app,
++                device.inboundAppMessages(lockerEntry.id),
++                ack = { id -> device.sendAppMessageResult(AppMessageResult.ACK(id)) },
++                sendToWatch = { data ->
++                    val message = AppMessageData(device.transactionSequence.next(), lockerEntry.id, data)
++                    device.sendAppMessage(message) is AppMessageResult.ACK
++                },
++            )
++        }
++    }
++
+     private suspend fun handleNewRunningApp(lockerEntry: LockerEntry) {
+         try {
+             currentEntry = lockerEntry
+diff --git a/libpebble3/src/commonTest/kotlin/com/anopticlabs/gravel/watchapp/WatchAppCapturesTest.kt b/libpebble3/src/commonTest/kotlin/com/anopticlabs/gravel/watchapp/WatchAppCapturesTest.kt
+index 5cd0f7362..9c09fddf5 100644
+--- a/libpebble3/src/commonTest/kotlin/com/anopticlabs/gravel/watchapp/WatchAppCapturesTest.kt
++++ b/libpebble3/src/commonTest/kotlin/com/anopticlabs/gravel/watchapp/WatchAppCapturesTest.kt
+@@ -67,8 +67,12 @@ class WatchAppCapturesTest {
+     fun theCaptureAppIsRelayedAndNeverReachesTheCompanionPath() = runTest {
+         val handler = Recorder()
+         val log = mutableListOf<String>()
+-        suspend fun start(uuid: Uuid, injected: InjectedWatchAppCaptures) =
+-            startAppSession(uuid, injected, relay = { log += "relay:${it.appUuid}" }, companions = { log += "companions:$uuid" })
++        suspend fun start(uuid: Uuid, injected: InjectedWatchAppCaptures) = startAppSession(
++            uuid, injected,
++            relay = { log += "relay:${it.appUuid}" },
++            native = { log += "native:${it.appUuid}" },
++            companions = { log += "companions:$uuid" },
++        )
+         val other = Uuid.parse("00000000-0000-0000-0000-0000000000aa")
+ 
+         start(app, InjectedWatchAppCaptures(handler))
+@@ -77,6 +81,58 @@ class WatchAppCapturesTest {
+         assertEquals(listOf("relay:$app", "companions:$other", "companions:$app"), log)
+     }
+ 
++    private class NativeRecorder(override val appUuid: Uuid) : NativeWatchApp {
++        override suspend fun run(link: NativeWatchAppLink) = Unit
++    }
++
++    @Test
++    fun aNativeAppIsRunInPlaceOfItsCompanionApps() = runTest {
++        val log = mutableListOf<String>()
++        val camera = Uuid.parse("c89a4732-d926-47e8-9a2f-28ca50616f24")
++        val other = Uuid.parse("00000000-0000-0000-0000-0000000000aa")
++        val injected = InjectedWatchAppCaptures(Recorder(), listOf(NativeRecorder(camera)))
++        for (uuid in listOf(camera, app, other)) {
++            startAppSession(
++                uuid, injected,
++                relay = { log += "relay:${it.appUuid}" },
++                native = { log += "native:${it.appUuid}" },
++                companions = { log += "companions:$uuid" },
++            )
++        }
++        assertEquals(listOf("native:$camera", "relay:$app", "companions:$other"), log)
++        assertTrue(injected.claims(camera) && injected.claims(app))
++        assertFalse(injected.claims(other), "PebbleKit may still start an app no one claims")
++        assertFalse(InjectedWatchAppCaptures(null).claims(app))
++    }
++
++    @Test
++    fun aNativeAppTakesEachMessageAckedAndSendsThroughTheLink() = runTest {
++        val log = mutableListOf<String>()
++        val messages = flowOf(
++            AppMessageData(7u, app, mapOf(1 to 1)),
++            AppMessageData(8u, app, mapOf(1 to 2)),
++        )
++        val nativeApp = object : NativeWatchApp {
++            override val appUuid = app
++            override suspend fun run(link: NativeWatchAppLink) {
++                link.inbound.collect { data ->
++                    log += "took:${data[1]}"
++                    log += "sent:${link.send(mapOf(2 to data[1]!!))}"
++                }
++            }
++        }
++        runNativeWatchApp(
++            nativeApp, messages,
++            ack = { id -> log += "ack:$id" },
++            sendToWatch = { data -> log += "send:${data[2]}"; data[2] == 1 },
++        )
++        assertEquals(
++            listOf("ack:7", "took:1", "send:1", "sent:true", "ack:8", "took:2", "send:2", "sent:false"),
++            log,
++            "each message is ACKed before the app sees it, and a send reports the watch's answer",
++        )
++    }
++
+     @Test
+     fun onlyARegularFileCountsAsACachedPbw() = runTest {
+         val dir = Path(SystemTemporaryDirectory, "gravel-pbw-${Random.nextLong()}")
+diff --git a/pebble/src/commonMain/kotlin/coredevices/pebble/watchModule.kt b/pebble/src/commonMain/kotlin/coredevices/pebble/watchModule.kt
+index 37f46f48c..d00d1d3ed 100644
+--- a/pebble/src/commonMain/kotlin/coredevices/pebble/watchModule.kt
++++ b/pebble/src/commonMain/kotlin/coredevices/pebble/watchModule.kt
+@@ -16,6 +16,7 @@ import com.anopticlabs.gravel.ui.AppSetupSpeech
+ import com.anopticlabs.gravel.ui.NotebookSetupViewModel
+ import com.anopticlabs.gravel.ui.SetupSpeech
+ import com.anopticlabs.gravel.ui.TextModelsViewModel
++import com.anopticlabs.gravel.watchapp.NativeWatchApp
+ import coredevices.pebble.health.createPlatformHealthManager
+ import coredevices.pebble.account.BootConfigProvider
+ import coredevices.pebble.account.FirestoreKnownWatchesDao
+@@ -135,6 +136,8 @@ val watchModule = module {
+             networkDenyEnforcement = getOrNull() ?: UnreportedNetworkDenyEnforcement,
+             // Gravel: the Notebook watch app, where the platform's app module binds it.
+             watchAppCaptures = getOrNull(),
++            // Gravel: the native watch apps the platform's app modules bind (the camera remote).
++            nativeWatchApps = getAll<NativeWatchApp>(),
+             // Gravel: bound in utilModule.
+             pbwDownloadGate = get(),
+         )
+-- 
+2.55.0
+

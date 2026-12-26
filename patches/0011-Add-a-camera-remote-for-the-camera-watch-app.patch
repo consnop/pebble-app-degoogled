@@ -1,0 +1,1266 @@
+From 8ca8f13cb90f5c81255ba58eae942cc7d04f1415 Mon Sep 17 00:00:00 2001
+From: consnop <consnop@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 16:38:48 +0100
+Subject: [PATCH 11/11] Add a camera remote for the camera watch app
+
+While the camera remote watch app (UUID c89a4732-...-28ca50616f24) runs,
+Gravel opens a camera screen on the phone, over the lock screen like a
+camera opened from there, and turns the screen on. The watch shows the
+preview: CameraX analysis frames (about 320x240 YUV) turned upright with
+the phone, centre-cropped to 3:4 or 4:3, scaled to 150x200 or 200x150 and
+ordered-dithered to the watch's 64 colours, 6 bits a pixel, 22500 bytes a
+frame. The watch can ask for four greys instead, 7600 bytes a frame. Only
+the newest frame is sent, after the watch ACKs the one before, so the frame
+rate is whatever the Bluetooth link carries: measured through Gravel's
+link to a Pebble Time 2, about 45 KB/s, so 2 colour or 6 grey frames a
+second. Select on the watch takes a photo into DCIM/Camera (optionally
+after 3 or 10 s), Down switches between rear and front camera; the watch
+app is in the consnop pebble workspace (apps/camremote).
+
+The screen starts from the background, which Android allows because
+Gravel is the watch's associated companion app. If it has not started the
+camera 10 s later the watch is told so, and Select there asks again. It has
+no viewfinder, which leaves out camera-view and the appcompat, fragment and
+camera-video libraries it brings; the watch is the viewfinder. The screen
+finishes when the watch app closes, and leaving it tells the watch the
+camera closed.
+
+The screen asks for the camera permission itself when it opens: it is in
+the foreground then, and adding the camera to the shared Permission enum
+would touch every exhaustive branch on it, iOS included. Below Android 10
+saving needs a storage permission Gravel does not hold, so there the photo
+fails and the watch says so.
+
+Any watch app can declare the UUID. What one gets is a visible camera
+screen on the phone, photos saved into the gallery, and 150x200 previews;
+it has no PebbleKit JS side here to send them anywhere.
+
+New dependencies: androidx.camera camera-camera2 and camera-lifecycle
+1.7.0 (current stable, Apache 2.0, Google's Maven repository). camera-core
+packages two prebuilt native libraries, libimage_processing_util_jni.so and
+libsurface_util_jni.so, now on VerifyNativeLibPaths' dependency list.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ androidApp/build.gradle.kts                   |   8 +-
+ androidApp/src/main/AndroidManifest.xml       |  12 +
+ composeApp/build.gradle.kts                   |   3 +
+ .../gravel/camera/CameraRemotePreviewTest.kt  | 132 ++++++++
+ .../gravel/camera/CameraRemoteTest.kt         | 163 ++++++++++
+ .../anopticlabs/gravel/camera/CameraRemote.kt | 242 ++++++++++++++
+ .../gravel/camera/CameraRemoteActivity.kt     | 298 ++++++++++++++++++
+ .../gravel/camera/CameraRemoteModule.kt       |  20 ++
+ .../gravel/camera/CameraRemotePreview.kt      | 192 +++++++++++
+ .../coredevices/coreapp/MainApplication.kt    |   2 +
+ .../androidMain/res/values/camera_remote.xml  |   5 +
+ gradle/libs.versions.toml                     |   3 +
+ 12 files changed, 1079 insertions(+), 1 deletion(-)
+ create mode 100644 composeApp/src/androidHostTest/kotlin/com/anopticlabs/gravel/camera/CameraRemotePreviewTest.kt
+ create mode 100644 composeApp/src/androidHostTest/kotlin/com/anopticlabs/gravel/camera/CameraRemoteTest.kt
+ create mode 100644 composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/camera/CameraRemote.kt
+ create mode 100644 composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/camera/CameraRemoteActivity.kt
+ create mode 100644 composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/camera/CameraRemoteModule.kt
+ create mode 100644 composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/camera/CameraRemotePreview.kt
+ create mode 100644 composeApp/src/androidMain/res/values/camera_remote.xml
+
+diff --git a/androidApp/build.gradle.kts b/androidApp/build.gradle.kts
+index 6c2248813..96447789b 100644
+--- a/androidApp/build.gradle.kts
++++ b/androidApp/build.gradle.kts
+@@ -773,7 +773,13 @@ androidComponents {
+             builtHere.set(
+                 setOf("libwhisperjni.so", "libwhispercpu.so", "libllmjni.so", "libllmcpu.so", "libgravelsocketfilter.so"),
+             )
+-            dependencies.set(setOf("libsqliteJni.so", "libspeex_codec.so", "libandroidx.graphics.path.so"))
++            dependencies.set(
++                setOf(
++                    "libsqliteJni.so", "libspeex_codec.so", "libandroidx.graphics.path.so",
++                    // androidx.camera:camera-core, for the camera remote.
++                    "libimage_processing_util_jni.so", "libsurface_util_jni.so",
++                ),
++            )
+         }
+         variant.artifacts.use(verifyPaths)
+             .wiredWith(VerifyNativeLibPaths::nativeLibs)
+diff --git a/androidApp/src/main/AndroidManifest.xml b/androidApp/src/main/AndroidManifest.xml
+index d609ed478..708eb904f 100644
+--- a/androidApp/src/main/AndroidManifest.xml
++++ b/androidApp/src/main/AndroidManifest.xml
+@@ -1,6 +1,9 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <manifest xmlns:tools="http://schemas.android.com/tools" xmlns:android="http://schemas.android.com/apk/res/android">
+     <uses-permission android:name="android.permission.INTERNET" />
++    <!-- Gravel: the camera remote watch app takes photos with the phone's camera. -->
++    <uses-permission android:name="android.permission.CAMERA" />
++    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+@@ -109,6 +112,15 @@
+             excludeFromRecents prevent the activity from being resumed/recreated without
+             its original launching intent.
+         -->
++        <!-- Gravel: the camera remote's phone screen, shown while its watch app runs. Its own task, out of
++             recents, so over the lock screen it is the only Gravel screen reachable. -->
++        <activity
++            android:name="com.anopticlabs.gravel.camera.CameraRemoteActivity"
++            android:exported="false"
++            android:excludeFromRecents="true"
++            android:launchMode="singleInstance"
++            android:taskAffinity="com.anopticlabs.gravel.camera"
++            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize" />
+         <activity
+             android:name="com.viktormykhailiv.kmp.health.HealthConnectPermissionActivity"
+             android:noHistory="true"
+diff --git a/composeApp/build.gradle.kts b/composeApp/build.gradle.kts
+index b017349ae..8b2006aa7 100644
+--- a/composeApp/build.gradle.kts
++++ b/composeApp/build.gradle.kts
+@@ -188,6 +188,9 @@ kotlin {
+             implementation(libs.coroutines.android)
+             implementation(libs.androidx.work)
+             implementation(libs.coil.gif)
++            // Gravel: the camera remote takes photos and preview frames with CameraX.
++            implementation(libs.androidx.camera.camera2)
++            implementation(libs.androidx.camera.lifecycle)
+         }
+         getByName("androidHostTest").dependencies {
+             implementation(libs.ktor.client.okhttp)
+diff --git a/composeApp/src/androidHostTest/kotlin/com/anopticlabs/gravel/camera/CameraRemotePreviewTest.kt b/composeApp/src/androidHostTest/kotlin/com/anopticlabs/gravel/camera/CameraRemotePreviewTest.kt
+new file mode 100644
+index 000000000..30db9ac67
+--- /dev/null
++++ b/composeApp/src/androidHostTest/kotlin/com/anopticlabs/gravel/camera/CameraRemotePreviewTest.kt
+@@ -0,0 +1,132 @@
++package com.anopticlabs.gravel.camera
++
++import kotlin.test.Test
++import kotlin.test.assertEquals
++import kotlin.test.assertFailsWith
++import kotlin.test.assertTrue
++
++class CameraRemotePreviewTest {
++    // A 32x24 sensor image, black on the left half and white on the right.
++    private val width = 32
++    private val height = 24
++    private val split = ByteArray(width * height) { i -> if (i % width < width / 2) 0 else -1 }
++
++    private fun grey(luma: ByteArray, w: Int, h: Int, rowStride: Int, rotation: Int, mirror: Boolean) =
++        encodePreview(YuvImage(w, h, luma, rowStride), rotation, mirror, FORMAT_GREY)
++
++    private fun PreviewFrame.stride() = (width + 3) / 4
++    private fun PreviewFrame.pixel(x: Int, y: Int) = (pixels[y * stride() + x / 4].toInt() shr (6 - 2 * (x % 4))) and 3
++
++    @Test
++    fun aSensorImageIsTurnedUprightAndMirroredAsAsked() {
++        // Corner pixels of the upright frame: top-left, top-right, bottom-left, bottom-right.
++        fun corners(rotation: Int, mirror: Boolean): List<Int> {
++            val f = grey(split, width, height, width, rotation, mirror)
++            return listOf(f.pixel(0, 0), f.pixel(f.width - 1, 0), f.pixel(0, f.height - 1), f.pixel(f.width - 1, f.height - 1))
++        }
++        assertEquals(listOf(0, 3, 0, 3), corners(0, false))
++        assertEquals(listOf(3, 0, 3, 0), corners(0, true))
++        assertEquals(listOf(3, 0, 3, 0), corners(180, false))
++        // Turned clockwise, the sensor's left edge becomes the top.
++        assertEquals(listOf(0, 0, 3, 3), corners(90, false))
++        assertEquals(listOf(3, 3, 0, 0), corners(270, false))
++    }
++
++    @Test
++    fun theFrameIsPortraitOrLandscapeAsTheUprightImageIs() {
++        val landscape = grey(split, width, height, width, 0, false)
++        assertEquals(PREVIEW_LONG to PREVIEW_SHORT, landscape.width to landscape.height)
++        assertEquals(50 * 150, landscape.pixels.size)
++        val portrait = grey(split, width, height, width, 90, false)
++        assertEquals(PREVIEW_SHORT to PREVIEW_LONG, portrait.width to portrait.height)
++        assertEquals(38 * 200, portrait.pixels.size, "150 pixels take 38 bytes a row")
++    }
++
++    @Test
++    fun aWiderImageIsCroppedToTheMiddle() {
++        // 16:9, with black only in the outer 40 columns that a 4:3 crop leaves out.
++        val w = 320
++        val h = 180
++        val luma = ByteArray(w * h) { i -> if (i % w < 40 || i % w >= w - 40) 0 else -1 }
++        val frame = grey(luma, w, h, w, 0, false)
++        assertTrue(frame.pixels.all { it == (-1).toByte() }, "nothing of the cropped-off edges shows")
++    }
++
++    @Test
++    fun rowPaddingIsIgnored() {
++        val rowStride = width + 16
++        val padded = ByteArray(rowStride * height) { i ->
++            val x = i % rowStride
++            when {
++                x >= width -> 77
++                x < width / 2 -> 0
++                else -> -1
++            }
++        }
++        assertTrue(
++            grey(padded, width, height, rowStride, 90, false).pixels
++                .contentEquals(grey(split, width, height, width, 90, false).pixels),
++        )
++    }
++
++    @Test
++    fun aGradientKeepsItsOrderAndUsesAllFourGreys() {
++        val luma = ByteArray(width * height) { i -> ((i % width) * 255 / (width - 1)).toByte() }
++        val frame = grey(luma, width, height, width, 0, false)
++        val row = (0 until frame.width).map { frame.pixel(it, 10) }
++        assertEquals(setOf(0, 1, 2, 3), row.toSet())
++        val quarters = row.chunked(row.size / 4).take(4).map { it.average() }
++        assertEquals(quarters.sorted(), quarters, "darker on the left, lighter on the right")
++    }
++
++    @Test
++    fun aTooShortPlaneIsRefused() {
++        assertFailsWith<IllegalArgumentException> { grey(ByteArray(10), width, height, width, 0, false) }
++        assertFailsWith<IllegalArgumentException> { grey(split, width, height, width, 45, false) }
++        assertFailsWith<IllegalArgumentException>("colour needs the chroma planes") {
++            encodePreview(YuvImage(width, height, split, width), 0, false, FORMAT_COLOUR)
++        }
++    }
++
++    // A flat colour as camera YUV: full-res Y, and U and V interleaved at half resolution (pixel stride 2).
++    private fun flat(yValue: Int, uValue: Int, vValue: Int): YuvImage {
++        val uvRowStride = width
++        val uv = ByteArray(uvRowStride * height / 2)
++        val u = ByteArray(uv.size) { if (it % 2 == 0) uValue.toByte() else vValue.toByte() }
++        val v = ByteArray(uv.size - 1) { if (it % 2 == 0) vValue.toByte() else uValue.toByte() }
++        return YuvImage(width, height, ByteArray(width * height) { yValue.toByte() }, width, u, v, uvRowStride, 2)
++    }
++
++    private fun PreviewFrame.colours(): List<Int> {
++        val out = ArrayList<Int>()
++        for (i in pixels.indices step 3) {
++            val bits = ((pixels[i].toInt() and 0xFF) shl 16) or ((pixels[i + 1].toInt() and 0xFF) shl 8) or (pixels[i + 2].toInt() and 0xFF)
++            for (k in 3 downTo 0) out += (bits shr (6 * k)) and 0x3F
++        }
++        return out
++    }
++
++    @Test
++    fun colourFramesPackSixBitsAPixel() {
++        // Pure red, (255, 0, 0), in full-range BT.601.
++        val red = encodePreview(flat(76, 85, 255), 90, false, FORMAT_COLOUR)
++        assertEquals(PREVIEW_SHORT to PREVIEW_LONG, red.width to red.height)
++        assertEquals(150 * 200 * 3 / 4, red.pixels.size)
++        assertTrue(red.colours().all { it == 0b110000 }, "every pixel is the watch's pure red")
++        val white = encodePreview(flat(255, 128, 128), 0, false, FORMAT_COLOUR)
++        assertTrue(white.colours().all { it == 0b111111 })
++        val black = encodePreview(flat(0, 128, 128), 0, true, FORMAT_COLOUR)
++        assertTrue(black.colours().all { it == 0 })
++    }
++
++    @Test
++    fun colourFramesTurnLikeGreyOnes() {
++        val y = ByteArray(width * height) { i -> if (i % width < width / 2) 0 else -1 }
++        val chroma = ByteArray(width * height / 2) { 128.toByte() }
++        val image = YuvImage(width, height, y, width, chroma, chroma.copyOf(chroma.size - 1), width, 2)
++        val frame = encodePreview(image, 90, false, FORMAT_COLOUR)
++        val c = frame.colours()
++        assertEquals(0, c.first(), "the sensor's dark left edge is the top")
++        assertEquals(0b111111, c.last())
++    }
++}
+diff --git a/composeApp/src/androidHostTest/kotlin/com/anopticlabs/gravel/camera/CameraRemoteTest.kt b/composeApp/src/androidHostTest/kotlin/com/anopticlabs/gravel/camera/CameraRemoteTest.kt
+new file mode 100644
+index 000000000..afa989563
+--- /dev/null
++++ b/composeApp/src/androidHostTest/kotlin/com/anopticlabs/gravel/camera/CameraRemoteTest.kt
+@@ -0,0 +1,163 @@
++package com.anopticlabs.gravel.camera
++
++import com.anopticlabs.gravel.watchapp.NativeWatchAppLink
++import io.rebble.libpebblecommon.services.appmessage.AppMessageDictionary
++import kotlinx.coroutines.channels.Channel
++import kotlinx.coroutines.flow.Flow
++import kotlinx.coroutines.flow.receiveAsFlow
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.test.advanceTimeBy
++import kotlinx.coroutines.test.runCurrent
++import kotlinx.coroutines.test.runTest
++import kotlin.test.Test
++import kotlin.test.assertContentEquals
++import kotlin.test.assertEquals
++import kotlin.test.assertNotNull
++import kotlin.test.assertNull
++import kotlin.test.assertTrue
++import kotlin.time.Duration.Companion.seconds
++
++class CameraRemoteTest {
++    private class FakeLink(private val accept: (AppMessageDictionary) -> Boolean = { true }) : NativeWatchAppLink {
++        val fromWatch = Channel<AppMessageDictionary>(Channel.UNLIMITED)
++        val sent = mutableListOf<AppMessageDictionary>()
++        override val inbound: Flow<AppMessageDictionary> = fromWatch.receiveAsFlow()
++        override suspend fun send(data: AppMessageDictionary): Boolean {
++            sent += data
++            return accept(data)
++        }
++
++        fun statuses() = sent.mapNotNull { it[CameraRemoteKeys.STATUS] }.map { (it as UByte).toInt() }
++        fun frames() = sent.filter { CameraRemoteKeys.PIXELS in it }
++    }
++
++    private fun frame(size: Int) = PreviewFrame(150, 200, FORMAT_GREY, ByteArray(size) { it.toByte() })
++
++    @Test
++    fun aFrameIsSplitIntoChunksTheWatchHasRoomFor() {
++        val messages = frameMessages(frame(7600), maxChunk = 3000)
++        assertEquals(listOf(0u, 3000u, 6000u), messages.map { it[CameraRemoteKeys.OFFSET] })
++        assertEquals(listOf(3000, 3000, 1600), messages.map { (it[CameraRemoteKeys.PIXELS] as ByteArray).size })
++        assertTrue(messages.all { it[CameraRemoteKeys.WIDTH] == 150.toUShort() && it[CameraRemoteKeys.HEIGHT] == 200.toUShort() })
++        assertTrue(messages.all { it[CameraRemoteKeys.FORMAT] == FORMAT_GREY.toUByte() })
++        assertContentEquals(frame(7600).pixels, messages.flatMap { (it[CameraRemoteKeys.PIXELS] as ByteArray).toList() }.toByteArray())
++        assertEquals(1, frameMessages(frame(7600), maxChunk = 8136).size, "the watch app's 8200-byte inbox takes a frame whole")
++    }
++
++    @Test
++    fun watchIntegersAreReadWhateverTheirWidth() {
++        assertEquals(8200L, (8200L as Any).asWatchInt())
++        assertEquals(3L, 3.toULong().asWatchInt())
++        assertEquals(3L, 3.toUByte().asWatchInt())
++        assertNull("3".asWatchInt())
++        assertNull(null.asWatchInt())
++    }
++
++    @Test
++    fun nothingIsSentBeforeTheHelloAndEveryHelloIsAnsweredWithTheState() = runTest {
++        val session = CameraRemoteSession()
++        val link = FakeLink()
++        val pump = launch { session.pump(link) }
++        session.offerFrame(frame(100))
++        runCurrent()
++        assertTrue(link.sent.isEmpty(), "no chunk size yet")
++        assertEquals(false, session.wantsFrame())
++
++        session.onWatchMessage(mapOf(CameraRemoteKeys.HELLO to 8200L))
++        runCurrent()
++        assertEquals(listOf(CameraRemoteStatus.OPENING.code), link.statuses())
++        assertEquals(1, link.frames().size, "the frame offered before the hello goes once there is room")
++        assertTrue(session.wantsFrame())
++
++        session.report(CameraRemoteStatus.READY)
++        session.onWatchMessage(mapOf(CameraRemoteKeys.HELLO to 8200L))
++        runCurrent()
++        assertEquals(listOf(1, 2, 2), link.statuses())
++        pump.cancel()
++    }
++
++    @Test
++    fun statusesGoBeforeFramesAndOnlyTheNewestFrameIsSent() = runTest {
++        val session = CameraRemoteSession()
++        val link = FakeLink()
++        session.onWatchMessage(mapOf(CameraRemoteKeys.HELLO to 8200L))
++        session.offerFrame(frame(10))
++        session.offerFrame(frame(20))
++        session.report(CameraRemoteStatus.READY)
++        val pump = launch { session.pump(link) }
++        runCurrent()
++        assertEquals(listOf(1, 2), link.statuses())
++        assertEquals(listOf(20), link.frames().map { (it[CameraRemoteKeys.PIXELS] as ByteArray).size })
++        assertEquals(CameraRemoteKeys.STATUS, link.sent.first().keys.single())
++        pump.cancel()
++    }
++
++    @Test
++    fun aRefusedChunkDropsTheRestOfItsFrame() = runTest {
++        val session = CameraRemoteSession()
++        val link = FakeLink(accept = { it[CameraRemoteKeys.OFFSET] != 256u })
++        session.onWatchMessage(mapOf(CameraRemoteKeys.HELLO to 0L)) // the smallest chunk: 256 bytes
++        val pump = launch { session.pump(link) }
++        session.offerFrame(frame(1000))
++        runCurrent()
++        assertEquals(listOf(0u, 256u), link.frames().map { it[CameraRemoteKeys.OFFSET] })
++        assertTrue(session.wantsFrame(), "the next frame is wanted")
++        pump.cancel()
++    }
++
++    @Test
++    fun theWatchChoosesColourOrGrey() {
++        val session = CameraRemoteSession()
++        assertEquals(FORMAT_COLOUR, session.format, "colour until the watch says otherwise")
++        session.onWatchMessage(mapOf(CameraRemoteKeys.HELLO to 8200L, CameraRemoteKeys.COLOUR to 0L))
++        assertEquals(FORMAT_GREY, session.format)
++        session.onWatchMessage(mapOf(CameraRemoteKeys.COLOUR to 1L))
++        assertEquals(FORMAT_COLOUR, session.format)
++    }
++
++    @Test
++    fun watchCommandsReachTheCameraScreenInOrder() {
++        val session = CameraRemoteSession()
++        session.onWatchMessage(mapOf(CameraRemoteKeys.SHUTTER to 3L))
++        session.onWatchMessage(mapOf(CameraRemoteKeys.CANCEL to 1L))
++        session.onWatchMessage(mapOf(CameraRemoteKeys.FLIP to 1L))
++        session.onWatchMessage(mapOf(CameraRemoteKeys.SHUTTER to 600L))
++        val commands = List(4) { session.commands.tryReceive().getOrNull() }
++        assertEquals(
++            listOf(CameraCommand.Shutter(3), CameraCommand.Cancel, CameraCommand.Flip, CameraCommand.Shutter(MAX_SHUTTER_DELAY_SECONDS)),
++            commands,
++        )
++    }
++
++    @Test
++    fun aScreenThatDoesNotStartIsReportedAndTheWatchCanAskAgain() = runTest {
++        var opens = 0
++        val remote = CameraRemote(openCameraScreen = { opens++ }, openTimeout = 10.seconds)
++        val link = FakeLink()
++        val run = launch { remote.run(link) }
++        runCurrent()
++        val session = assertNotNull(remote.session.value)
++        assertEquals(1, opens)
++        link.fromWatch.send(mapOf(CameraRemoteKeys.HELLO to 8200L))
++        advanceTimeBy(11.seconds)
++        runCurrent()
++        assertEquals(CameraRemoteStatus.OPEN_FAILED, session.state)
++        assertEquals(listOf(1, 7), link.statuses())
++
++        link.fromWatch.send(mapOf(CameraRemoteKeys.OPEN to 1L))
++        runCurrent()
++        assertEquals(2, opens)
++        session.report(CameraRemoteStatus.READY)
++        advanceTimeBy(11.seconds)
++        runCurrent()
++        assertEquals(CameraRemoteStatus.READY, session.state, "a screen that started is not reported")
++
++        link.fromWatch.send(mapOf(CameraRemoteKeys.OPEN to 1L))
++        runCurrent()
++        assertEquals(2, opens, "an open camera is not opened again")
++
++        run.cancel()
++        runCurrent()
++        assertNull(remote.session.value, "the screen finishes once the watch app closes")
++    }
++}
+diff --git a/composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/camera/CameraRemote.kt b/composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/camera/CameraRemote.kt
+new file mode 100644
+index 000000000..a1c80b83e
+--- /dev/null
++++ b/composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/camera/CameraRemote.kt
+@@ -0,0 +1,242 @@
++package com.anopticlabs.gravel.camera
++
++import co.touchlab.kermit.Logger
++import com.anopticlabs.gravel.watchapp.NativeWatchApp
++import com.anopticlabs.gravel.watchapp.NativeWatchAppLink
++import io.rebble.libpebblecommon.services.appmessage.AppMessageDictionary
++import java.util.concurrent.ConcurrentLinkedQueue
++import java.util.concurrent.atomic.AtomicReference
++import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.channels.Channel
++import kotlinx.coroutines.channels.ReceiveChannel
++import kotlinx.coroutines.coroutineScope
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.flow.MutableStateFlow
++import kotlinx.coroutines.flow.StateFlow
++import kotlinx.coroutines.flow.asStateFlow
++import kotlinx.coroutines.flow.collectLatest
++import kotlinx.coroutines.flow.receiveAsFlow
++import kotlinx.coroutines.launch
++import kotlin.time.Duration
++import kotlin.time.Duration.Companion.seconds
++import kotlin.uuid.Uuid
++
++// The contract with the camera remote watch app: its UUID, message keys and status codes.
++val CAMERA_REMOTE_UUID: Uuid = Uuid.parse("c89a4732-d926-47e8-9a2f-28ca50616f24")
++
++internal object CameraRemoteKeys {
++    /** Watch: its AppMessage inbox size. Answered with the current status. */
++    const val HELLO = 1
++    /** Watch: take a photo after this many seconds. */
++    const val SHUTTER = 2
++    /** Watch: switch between the rear and the front camera. */
++    const val FLIP = 3
++    /** Watch: cancel a timed photo. */
++    const val CANCEL = 4
++    /** Watch: open the camera screen again. */
++    const val OPEN = 5
++    /** Watch: 1 for colour frames, 0 for grey; with every hello and on a change. */
++    const val COLOUR = 6
++    const val STATUS = 10
++    const val WIDTH = 11
++    const val HEIGHT = 12
++    const val OFFSET = 13
++    const val PIXELS = 14
++    /** Phone: the frame's format, [FORMAT_GREY] or [FORMAT_COLOUR]. */
++    const val FORMAT = 15
++}
++
++enum class CameraRemoteStatus(val code: Int) {
++    OPENING(1),
++    READY(2),
++    SAVED(3),
++    FAILED(4),
++    NO_PERMISSION(5),
++    CLOSED(6),
++    OPEN_FAILED(7),
++    CAPTURING(8),
++}
++
++sealed interface CameraCommand {
++    data class Shutter(val delaySeconds: Int) : CameraCommand
++    data object Cancel : CameraCommand
++    data object Flip : CameraCommand
++}
++
++/** Room left in the watch's inbox for the dictionary header and the frame's other tuples. */
++internal const val DICT_OVERHEAD = 64
++
++/** Bounds on a frame chunk: the watch app asks for 8200-byte inboxes; a grey frame is 7600 bytes, a colour one 22500. */
++internal const val MIN_CHUNK = 256
++internal const val MAX_CHUNK = 8192
++
++internal const val MAX_SHUTTER_DELAY_SECONDS = 30
++
++/** The messages that carry [frame], each holding at most [maxChunk] pixel bytes. */
++internal fun frameMessages(frame: PreviewFrame, maxChunk: Int): List<AppMessageDictionary> =
++    (frame.pixels.indices step maxChunk).map { offset ->
++        mapOf(
++            CameraRemoteKeys.WIDTH to frame.width.toUShort(),
++            CameraRemoteKeys.HEIGHT to frame.height.toUShort(),
++            CameraRemoteKeys.OFFSET to offset.toUInt(),
++            CameraRemoteKeys.FORMAT to frame.format.toUByte(),
++            CameraRemoteKeys.PIXELS to frame.pixels.copyOfRange(offset, minOf(offset + maxChunk, frame.pixels.size)),
++        )
++    }
++
++/** An integer tuple's value, whichever width and signedness the watch app wrote it with. */
++internal fun Any?.asWatchInt(): Long? = when (this) {
++    is Long -> this
++    is Int -> toLong()
++    is Short -> toLong()
++    is Byte -> toLong()
++    is ULong -> toLong()
++    is UInt -> toLong()
++    is UShort -> toLong()
++    is UByte -> toLong()
++    else -> null
++}
++
++/**
++ * One run of the camera remote watch app, shared by its AppMessage link and the camera screen. The
++ * screen offers frames and reports statuses; [pump] sends them, one message at a time, statuses
++ * first, and only the newest frame.
++ */
++class CameraRemoteSession internal constructor() {
++    private val wake = Channel<Unit>(Channel.CONFLATED)
++    private val statuses = ConcurrentLinkedQueue<CameraRemoteStatus>()
++    private val latestFrame = AtomicReference<PreviewFrame?>(null)
++    private val _commands = Channel<CameraCommand>(Channel.UNLIMITED)
++    internal val openRequests = Channel<Unit>(Channel.CONFLATED)
++
++    /** 0 until the watch app's hello: nothing is sent before it, since the chunk size comes from it. */
++    @Volatile
++    internal var maxChunk = 0
++        private set
++
++    /** The camera's state as the watch was last told it; SAVED and FAILED are events, not states. */
++    @Volatile
++    var state = CameraRemoteStatus.OPENING
++        private set
++
++    /** The frame format the watch asked for: colour until it says grey. */
++    @Volatile
++    var format = FORMAT_COLOUR
++        private set
++
++    /** The watch's commands, in order, for the camera screen. */
++    val commands: ReceiveChannel<CameraCommand> get() = _commands
++
++    /** Whether the camera screen should encode a frame: the watch said hello and has the last one. */
++    fun wantsFrame(): Boolean = maxChunk > 0 && latestFrame.get() == null
++
++    fun offerFrame(frame: PreviewFrame) {
++        latestFrame.set(frame)
++        wake.trySend(Unit)
++    }
++
++    fun report(status: CameraRemoteStatus) {
++        if (status != CameraRemoteStatus.SAVED && status != CameraRemoteStatus.FAILED) state = status
++        statuses.add(status)
++        wake.trySend(Unit)
++    }
++
++    internal fun onWatchMessage(data: AppMessageDictionary) {
++        data[CameraRemoteKeys.HELLO].asWatchInt()?.let { inbox ->
++            maxChunk = (inbox - DICT_OVERHEAD).coerceIn(MIN_CHUNK.toLong(), MAX_CHUNK.toLong()).toInt()
++            statuses.add(state)
++            wake.trySend(Unit)
++        }
++        data[CameraRemoteKeys.COLOUR].asWatchInt()?.let { colour ->
++            format = if (colour != 0L) FORMAT_COLOUR else FORMAT_GREY
++        }
++        data[CameraRemoteKeys.SHUTTER].asWatchInt()?.let { delay ->
++            _commands.trySend(CameraCommand.Shutter(delay.coerceIn(0, MAX_SHUTTER_DELAY_SECONDS.toLong()).toInt()))
++        }
++        if (CameraRemoteKeys.CANCEL in data) _commands.trySend(CameraCommand.Cancel)
++        if (CameraRemoteKeys.FLIP in data) _commands.trySend(CameraCommand.Flip)
++        if (CameraRemoteKeys.OPEN in data) openRequests.trySend(Unit)
++    }
++
++    internal suspend fun pump(link: NativeWatchAppLink): Nothing {
++        while (true) {
++            val status = statuses.poll()
++            if (status != null) {
++                link.send(mapOf(CameraRemoteKeys.STATUS to status.code.toUByte()))
++                continue
++            }
++            val frame = latestFrame.get()
++            if (frame != null && maxChunk > 0) {
++                for (message in frameMessages(frame, maxChunk)) {
++                    // A refused chunk drops the frame; the watch starts over at the next offset 0.
++                    if (!link.send(message)) break
++                }
++                latestFrame.compareAndSet(frame, null)
++                continue
++            }
++            wake.receive()
++        }
++    }
++
++    internal fun close() {
++        _commands.close()
++    }
++}
++
++/**
++ * The camera remote watch app, run by Gravel itself: while it runs, the camera screen
++ * ([CameraRemoteActivity]) serves its [session]. A screen that has not started the camera
++ * [openTimeout] after it was asked to open is reported as [CameraRemoteStatus.OPEN_FAILED].
++ */
++class CameraRemote(
++    private val openCameraScreen: () -> Unit,
++    private val openTimeout: Duration = 10.seconds,
++) : NativeWatchApp {
++    override val appUuid: Uuid = CAMERA_REMOTE_UUID
++
++    private val _session = MutableStateFlow<CameraRemoteSession?>(null)
++
++    /** The running watch app's session; null while the watch app is closed. */
++    val session: StateFlow<CameraRemoteSession?> = _session.asStateFlow()
++
++    override suspend fun run(link: NativeWatchAppLink) {
++        val session = CameraRemoteSession()
++        _session.value = session
++        try {
++            coroutineScope {
++                launch { link.inbound.collect { session.onWatchMessage(it) } }
++                launch {
++                    session.openRequests.receiveAsFlow().collectLatest {
++                        if (session.state == CameraRemoteStatus.READY) return@collectLatest
++                        if (session.state != CameraRemoteStatus.OPENING) session.report(CameraRemoteStatus.OPENING)
++                        open(session)
++                    }
++                }
++                session.openRequests.trySend(Unit)
++                session.pump(link)
++            }
++        } finally {
++            _session.compareAndSet(session, null)
++            session.close()
++        }
++    }
++
++    private suspend fun open(session: CameraRemoteSession) {
++        try {
++            openCameraScreen()
++        } catch (e: CancellationException) {
++            throw e
++        } catch (e: Exception) {
++            logger.w(e) { "the camera screen could not be opened" }
++        }
++        delay(openTimeout)
++        if (session.state == CameraRemoteStatus.OPENING) {
++            logger.w { "the camera screen did not start within $openTimeout" }
++            session.report(CameraRemoteStatus.OPEN_FAILED)
++        }
++    }
++
++    private companion object {
++        val logger = Logger.withTag("CameraRemote")
++    }
++}
+diff --git a/composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/camera/CameraRemoteActivity.kt b/composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/camera/CameraRemoteActivity.kt
+new file mode 100644
+index 000000000..475ed31ae
+--- /dev/null
++++ b/composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/camera/CameraRemoteActivity.kt
+@@ -0,0 +1,298 @@
++package com.anopticlabs.gravel.camera
++
++import android.Manifest
++import android.content.ContentValues
++import android.content.pm.PackageManager
++import android.os.Build
++import android.os.Bundle
++import android.provider.MediaStore
++import android.util.Size
++import android.view.Gravity
++import android.view.OrientationEventListener
++import android.view.Surface
++import android.view.WindowManager
++import android.widget.TextView
++import androidx.activity.ComponentActivity
++import androidx.activity.result.contract.ActivityResultContracts
++import androidx.camera.core.CameraSelector
++import androidx.camera.core.ImageAnalysis
++import androidx.camera.core.ImageCapture
++import androidx.camera.core.ImageCaptureException
++import androidx.camera.core.ImageProxy
++import androidx.camera.core.resolutionselector.AspectRatioStrategy
++import androidx.camera.core.resolutionselector.ResolutionSelector
++import androidx.camera.core.resolutionselector.ResolutionStrategy
++import androidx.camera.lifecycle.ProcessCameraProvider
++import androidx.camera.lifecycle.awaitInstance
++import androidx.core.content.ContextCompat
++import androidx.lifecycle.Lifecycle
++import androidx.lifecycle.lifecycleScope
++import co.touchlab.kermit.Logger
++import coredevices.coreapp.shared.R
++import java.nio.ByteBuffer
++import java.text.SimpleDateFormat
++import java.util.Date
++import java.util.Locale
++import java.util.concurrent.ExecutorService
++import java.util.concurrent.Executors
++import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.Job
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.flow.collectLatest
++import kotlinx.coroutines.launch
++import org.koin.android.ext.android.inject
++
++/**
++ * The camera remote's phone side: shown while the watch app runs, over the lock screen too, like a
++ * camera opened from the lock screen. It has no viewfinder; the watch shows the preview. It takes
++ * photos into DCIM/Camera when the watch says, and finishes when the watch app closes.
++ */
++class CameraRemoteActivity : ComponentActivity() {
++    private val remote: CameraRemote by inject()
++
++    private lateinit var analysisExecutor: ExecutorService
++    private var provider: ProcessCameraProvider? = null
++    private var imageCapture: ImageCapture? = null
++    private var imageAnalysis: ImageAnalysis? = null
++    private var frontCamera = false
++    private var cameraBound = false
++    private var timedShot: Job? = null
++
++    // Written on the main thread, read by the analyzer thread.
++    @Volatile
++    private var session: CameraRemoteSession? = null
++
++    @Volatile
++    private var mirror = false
++
++    // Plane copies, reused from frame to frame; only the analysis thread touches them.
++    private var yBuffer = ByteArray(0)
++    private var uBuffer = ByteArray(0)
++    private var vBuffer = ByteArray(0)
++
++    private val requestCamera = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
++        if (granted) startCamera() else session?.report(CameraRemoteStatus.NO_PERMISSION)
++    }
++
++    // The photo and the watch's preview turn with the phone; the screen itself may not.
++    private val orientation by lazy {
++        object : OrientationEventListener(this) {
++            override fun onOrientationChanged(degrees: Int) {
++                if (degrees == ORIENTATION_UNKNOWN) return
++                val rotation = when (degrees) {
++                    in 45 until 135 -> Surface.ROTATION_270
++                    in 135 until 225 -> Surface.ROTATION_180
++                    in 225 until 315 -> Surface.ROTATION_90
++                    else -> Surface.ROTATION_0
++                }
++                imageCapture?.targetRotation = rotation
++                imageAnalysis?.targetRotation = rotation
++            }
++        }
++    }
++
++    override fun onCreate(savedInstanceState: Bundle?) {
++        super.onCreate(savedInstanceState)
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
++            setShowWhenLocked(true)
++            setTurnScreenOn(true)
++        } else {
++            @Suppress("DEPRECATION")
++            window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON)
++        }
++        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
++        setContentView(
++            TextView(this).apply {
++                setText(R.string.camera_remote_screen)
++                gravity = Gravity.CENTER
++                textSize = 18f
++                val padding = (24 * resources.displayMetrics.density).toInt()
++                setPadding(padding, padding, padding, padding)
++            },
++        )
++        analysisExecutor = Executors.newSingleThreadExecutor()
++
++        lifecycleScope.launch {
++            remote.session.collectLatest { current ->
++                session = current
++                if (current == null) {
++                    finish()
++                    return@collectLatest
++                }
++                if (cameraBound) current.report(CameraRemoteStatus.READY)
++                for (command in current.commands) handle(command, current)
++            }
++        }
++
++        startOrAskForCamera()
++        // The watch asking again reaches this instance: after a denied permission, ask once more.
++        addOnNewIntentListener { if (!cameraBound) startOrAskForCamera() }
++    }
++
++    private fun startOrAskForCamera() {
++        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
++            startCamera()
++        } else {
++            requestCamera.launch(Manifest.permission.CAMERA)
++        }
++    }
++
++    override fun onStart() {
++        super.onStart()
++        orientation.enable()
++        // Bound use cases restart with the lifecycle.
++        if (cameraBound) session?.report(CameraRemoteStatus.READY)
++    }
++
++    override fun onStop() {
++        orientation.disable()
++        timedShot?.cancel()
++        session?.report(CameraRemoteStatus.CLOSED)
++        super.onStop()
++    }
++
++    override fun onDestroy() {
++        analysisExecutor.shutdown()
++        super.onDestroy()
++    }
++
++    private fun startCamera() {
++        lifecycleScope.launch {
++            try {
++                provider = ProcessCameraProvider.awaitInstance(this@CameraRemoteActivity)
++                bind()
++            } catch (e: CancellationException) {
++                throw e
++            } catch (e: Exception) {
++                logger.w(e) { "the camera could not be started" }
++                cameraBound = false
++                session?.report(CameraRemoteStatus.OPEN_FAILED)
++            }
++        }
++    }
++
++    private fun bind() {
++        val provider = provider ?: return
++        val selector = if (frontCamera) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
++        if (!provider.hasCamera(selector)) {
++            logger.w { "no ${if (frontCamera) "front" else "rear"} camera" }
++            frontCamera = !frontCamera
++            if (!provider.hasCamera(if (frontCamera) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA)) {
++                session?.report(CameraRemoteStatus.OPEN_FAILED)
++                return
++            }
++            return bind()
++        }
++        val capture = ImageCapture.Builder()
++            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
++            .build()
++        val analysis = ImageAnalysis.Builder()
++            .setResolutionSelector(
++                ResolutionSelector.Builder()
++                    .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
++                    .setResolutionStrategy(ResolutionStrategy(Size(320, 240), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER))
++                    .build(),
++            )
++            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
++            .build()
++        analysis.setAnalyzer(analysisExecutor) { image -> image.use(::analyze) }
++        provider.unbindAll()
++        provider.bindToLifecycle(this, selector, capture, analysis)
++        imageCapture = capture
++        imageAnalysis = analysis
++        mirror = frontCamera
++        cameraBound = true
++        session?.report(CameraRemoteStatus.READY)
++    }
++
++    // On the analysis thread. Frames the watch has no room for are dropped unencoded.
++    private fun analyze(image: ImageProxy) {
++        val current = session ?: return
++        if (!current.wantsFrame()) return
++        val format = current.format
++        val planes = image.planes
++        yBuffer = copyPlane(planes[0].buffer, yBuffer)
++        val yuv = if (format == FORMAT_COLOUR) {
++            uBuffer = copyPlane(planes[1].buffer, uBuffer)
++            vBuffer = copyPlane(planes[2].buffer, vBuffer)
++            YuvImage(
++                image.width, image.height, yBuffer, planes[0].rowStride,
++                uBuffer, vBuffer, planes[1].rowStride, planes[1].pixelStride,
++            )
++        } else {
++            YuvImage(image.width, image.height, yBuffer, planes[0].rowStride)
++        }
++        current.offerFrame(encodePreview(yuv, image.imageInfo.rotationDegrees, mirror, format))
++    }
++
++    // YUV_420_888 gives U and V the same row and pixel strides, which YuvImage relies on.
++    private fun copyPlane(buffer: ByteBuffer, reuse: ByteArray): ByteArray {
++        val size = buffer.remaining()
++        val out = if (reuse.size >= size) reuse else ByteArray(size)
++        buffer.get(out, 0, size)
++        return out
++    }
++
++    private fun handle(command: CameraCommand, current: CameraRemoteSession) {
++        when (command) {
++            is CameraCommand.Shutter -> {
++                timedShot?.cancel()
++                timedShot = lifecycleScope.launch {
++                    delay(command.delaySeconds * 1000L)
++                    takePhoto(current)
++                }
++            }
++            CameraCommand.Cancel -> timedShot?.cancel()
++            CameraCommand.Flip -> {
++                if (!cameraBound) return
++                frontCamera = !frontCamera
++                try {
++                    bind()
++                } catch (e: Exception) {
++                    logger.w(e) { "the other camera could not be started" }
++                    current.report(CameraRemoteStatus.OPEN_FAILED)
++                }
++            }
++        }
++    }
++
++    private fun takePhoto(current: CameraRemoteSession) {
++        val capture = imageCapture
++        if (capture == null) {
++            current.report(CameraRemoteStatus.FAILED)
++            return
++        }
++        current.report(CameraRemoteStatus.CAPTURING)
++        val values = ContentValues().apply {
++            put(MediaStore.MediaColumns.DISPLAY_NAME, "IMG_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()))
++            put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
++            // Below Android 10 MediaStore needs the storage permission Gravel does not hold, so the save fails and is reported.
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) put(MediaStore.MediaColumns.RELATIVE_PATH, "DCIM/Camera")
++        }
++        val options = ImageCapture.OutputFileOptions.Builder(contentResolver, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values).build()
++        capture.takePicture(
++            options,
++            ContextCompat.getMainExecutor(this),
++            object : ImageCapture.OnImageSavedCallback {
++                override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
++                    current.report(CameraRemoteStatus.SAVED)
++                    current.report(stateAfterPhoto())
++                }
++
++                override fun onError(exception: ImageCaptureException) {
++                    logger.w(exception) { "the photo was not saved" }
++                    current.report(CameraRemoteStatus.FAILED)
++                    current.report(stateAfterPhoto())
++                }
++            },
++        )
++    }
++
++    // A photo can finish after the screen was left, which has already told the watch so.
++    private fun stateAfterPhoto() =
++        if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) CameraRemoteStatus.READY else CameraRemoteStatus.CLOSED
++
++    private companion object {
++        val logger = Logger.withTag("CameraRemoteActivity")
++    }
++}
+diff --git a/composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/camera/CameraRemoteModule.kt b/composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/camera/CameraRemoteModule.kt
+new file mode 100644
+index 000000000..735fb1818
+--- /dev/null
++++ b/composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/camera/CameraRemoteModule.kt
+@@ -0,0 +1,20 @@
++package com.anopticlabs.gravel.camera
++
++import android.content.Intent
++import com.anopticlabs.gravel.watchapp.NativeWatchApp
++import org.koin.android.ext.koin.androidContext
++import org.koin.dsl.bind
++import org.koin.dsl.module
++
++val cameraRemoteModule = module {
++    single {
++        val context = androidContext()
++        // Started from the background: Android allows it because Gravel is the watch's associated companion app.
++        CameraRemote(openCameraScreen = {
++            context.startActivity(
++                Intent(context, CameraRemoteActivity::class.java)
++                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
++            )
++        })
++    } bind NativeWatchApp::class
++}
+diff --git a/composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/camera/CameraRemotePreview.kt b/composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/camera/CameraRemotePreview.kt
+new file mode 100644
+index 000000000..85eb25680
+--- /dev/null
++++ b/composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/camera/CameraRemotePreview.kt
+@@ -0,0 +1,192 @@
++package com.anopticlabs.gravel.camera
++
++/**
++ * A preview frame as the camera remote watch app takes it, in one of two [format]s:
++ * [FORMAT_GREY], 2 bits a pixel (0 black to 3 white), leftmost pixel in the top bits, rows of
++ * `(width + 3) / 4` bytes; or [FORMAT_COLOUR], the watch's 64 colours as 6 bits a pixel (2 each of
++ * red, green, blue), packed four pixels to three bytes with no row padding.
++ */
++class PreviewFrame(val width: Int, val height: Int, val format: Int, val pixels: ByteArray)
++
++internal const val FORMAT_GREY = 2
++internal const val FORMAT_COLOUR = 6
++
++/** The frame's long and short side; 3:4 fits the watch's 200x228 screen above the app's status bar. */
++internal const val PREVIEW_LONG = 200
++internal const val PREVIEW_SHORT = 150
++
++private val BAYER_4X4 = intArrayOf(0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5)
++
++/**
++ * A YUV_420_888 camera image copied out of its planes: [y] at full resolution with [yRowStride];
++ * [u] and [v] at half resolution with [uvRowStride] and [uvPixelStride], or null for a grey frame.
++ */
++class YuvImage(
++    val width: Int,
++    val height: Int,
++    val y: ByteArray,
++    val yRowStride: Int,
++    val u: ByteArray? = null,
++    val v: ByteArray? = null,
++    val uvRowStride: Int = 0,
++    val uvPixelStride: Int = 1,
++)
++
++/**
++ * Turns a camera image into a [PreviewFrame] of [format]: turned upright by [rotationDegrees]
++ * (clockwise, as CameraX's `ImageInfo.rotationDegrees` gives it), mirrored if [mirror],
++ * centre-cropped to 3:4 or 4:3, box-averaged down, and ordered-dithered to the watch's levels,
++ * which keeps a still scene's pattern still from frame to frame. A grey frame is also stretched
++ * between its 2nd and 98th percentile; colour is left as the camera exposed it.
++ */
++fun encodePreview(image: YuvImage, rotationDegrees: Int, mirror: Boolean, format: Int): PreviewFrame {
++    val width = image.width
++    val height = image.height
++    require(rotationDegrees in setOf(0, 90, 180, 270)) { "rotation $rotationDegrees" }
++    require(format == FORMAT_GREY || format == FORMAT_COLOUR) { "format $format" }
++    require(width > 0 && height > 0 && image.yRowStride >= width && image.y.size >= image.yRowStride * (height - 1) + width)
++    val colour = format == FORMAT_COLOUR
++    val u = image.u
++    val v = image.v
++    if (colour) {
++        require(u != null && v != null)
++        val last = (height - 1) / 2 * image.uvRowStride + (width - 1) / 2 * image.uvPixelStride
++        require(image.uvPixelStride >= 1 && u.size > last && v.size > last)
++    }
++    val sideways = rotationDegrees == 90 || rotationDegrees == 270
++    val uprightW = if (sideways) height else width
++    val uprightH = if (sideways) width else height
++    val outW = if (uprightH > uprightW) PREVIEW_SHORT else PREVIEW_LONG
++    val outH = if (uprightH > uprightW) PREVIEW_LONG else PREVIEW_SHORT
++    val cropW: Int
++    val cropH: Int
++    if (uprightW.toLong() * outH > uprightH.toLong() * outW) {
++        cropW = uprightH * outW / outH
++        cropH = uprightH
++    } else {
++        cropW = uprightW
++        cropH = uprightW * outH / outW
++    }
++    val cropX = (uprightW - cropW) / 2
++    val cropY = (uprightH - cropH) / 2
++
++    // Upright coordinates to the sensor's.
++    fun sensorX(ux: Int, uy: Int): Int = when (rotationDegrees) {
++        0 -> ux
++        90 -> uy
++        180 -> width - 1 - ux
++        else -> width - 1 - uy
++    }
++    fun sensorY(ux: Int, uy: Int): Int = when (rotationDegrees) {
++        0 -> uy
++        90 -> height - 1 - ux
++        180 -> height - 1 - uy
++        else -> ux
++    }
++
++    val count = outW * outH
++    val lumas = IntArray(count)
++    val us = if (colour) IntArray(count) else null
++    val vs = if (colour) IntArray(count) else null
++    for (oy in 0 until outH) {
++        val y0 = cropY + oy * cropH / outH
++        val y1 = maxOf(y0 + 1, cropY + (oy + 1) * cropH / outH)
++        for (ox in 0 until outW) {
++            val x0 = cropX + ox * cropW / outW
++            val x1 = maxOf(x0 + 1, cropX + (ox + 1) * cropW / outW)
++            var sumY = 0
++            var sumU = 0
++            var sumV = 0
++            for (uy in y0 until y1) {
++                for (uxRaw in x0 until x1) {
++                    val ux = if (mirror) uprightW - 1 - uxRaw else uxRaw
++                    val sx = sensorX(ux, uy)
++                    val sy = sensorY(ux, uy)
++                    sumY += image.y[sy * image.yRowStride + sx].toInt() and 0xFF
++                    if (colour) {
++                        val c = sy / 2 * image.uvRowStride + sx / 2 * image.uvPixelStride
++                        sumU += u!![c].toInt() and 0xFF
++                        sumV += v!![c].toInt() and 0xFF
++                    }
++                }
++            }
++            val n = (y1 - y0) * (x1 - x0)
++            val i = oy * outW + ox
++            lumas[i] = sumY / n
++            if (colour) {
++                us!![i] = sumU / n
++                vs!![i] = sumV / n
++            }
++        }
++    }
++    val pixels = if (colour) packColour(lumas, us!!, vs!!, outW, outH) else packGrey(lumas, outW, outH)
++    return PreviewFrame(outW, outH, format, pixels)
++}
++
++/** One channel value (0 to 255) at ([x], [y]) ordered-dithered to 0 to 3. */
++private fun dither(value: Int, x: Int, y: Int): Int {
++    val threshold = (BAYER_4X4[(y and 3) * 4 + (x and 3)] * 2 + 1) * 255 / 32
++    return minOf(3, (value.coerceIn(0, 255) * 3 + threshold) / 255)
++}
++
++private fun packGrey(lumas: IntArray, w: Int, h: Int): ByteArray {
++    val histogram = IntArray(256)
++    for (l in lumas) histogram[l]++
++    var lo = percentile(histogram, lumas.size, 2)
++    var hi = percentile(histogram, lumas.size, 98)
++    // A flat scene (a wall, a covered lens) is stretched only a little, so noise stays noise.
++    if (hi - lo < 48) {
++        val mid = (hi + lo) / 2
++        lo = maxOf(0, mid - 24)
++        hi = minOf(255, mid + 24)
++    }
++    val stride = (w + 3) / 4
++    val out = ByteArray(stride * h)
++    for (y in 0 until h) {
++        for (x in 0 until w) {
++            val level = dither((lumas[y * w + x] - lo) * 255 / (hi - lo), x, y)
++            val i = y * stride + x / 4
++            out[i] = (out[i].toInt() or (level shl (6 - 2 * (x and 3)))).toByte()
++        }
++    }
++    return out
++}
++
++// Full-range BT.601, as camera YUV_420_888 frames come; the coefficients are scaled by 256.
++private fun packColour(lumas: IntArray, us: IntArray, vs: IntArray, w: Int, h: Int): ByteArray {
++    require(w * h % 4 == 0)
++    val out = ByteArray(w * h * 3 / 4)
++    var acc = 0
++    var accPixels = 0
++    var o = 0
++    for (y in 0 until h) {
++        for (x in 0 until w) {
++            val i = y * w + x
++            val l = lumas[i]
++            val cb = us[i] - 128
++            val cr = vs[i] - 128
++            val r = dither(l + (359 * cr shr 8), x, y)
++            val g = dither(l - ((88 * cb + 183 * cr) shr 8), x, y)
++            val b = dither(l + (454 * cb shr 8), x, y)
++            acc = (acc shl 6) or (r shl 4) or (g shl 2) or b
++            if (++accPixels == 4) {
++                out[o++] = (acc shr 16).toByte()
++                out[o++] = (acc shr 8).toByte()
++                out[o++] = acc.toByte()
++                acc = 0
++                accPixels = 0
++            }
++        }
++    }
++    return out
++}
++
++private fun percentile(histogram: IntArray, count: Int, percent: Int): Int {
++    val want = count * percent / 100
++    var seen = 0
++    for (v in histogram.indices) {
++        seen += histogram[v]
++        if (seen > want) return v
++    }
++    return 255
++}
+diff --git a/composeApp/src/androidMain/kotlin/coredevices/coreapp/MainApplication.kt b/composeApp/src/androidMain/kotlin/coredevices/coreapp/MainApplication.kt
+index 43f86b876..54726df89 100644
+--- a/composeApp/src/androidMain/kotlin/coredevices/coreapp/MainApplication.kt
++++ b/composeApp/src/androidMain/kotlin/coredevices/coreapp/MainApplication.kt
+@@ -38,6 +38,7 @@ import coredevices.ExperimentalDevices
+ import com.anopticlabs.gravel.app.notebookEnginesModule
+ import com.anopticlabs.gravel.app.notebookTabModule
+ import com.anopticlabs.gravel.app.notebookWatchAppModule
++import com.anopticlabs.gravel.camera.cameraRemoteModule
+ import com.anopticlabs.gravel.app.ringClientModule
+ import com.anopticlabs.gravel.app.textModelsModule
+ import com.anopticlabs.gravel.network.AndroidUnmeteredWifi
+@@ -125,6 +126,7 @@ class MainApplication : Application(), SingletonImageLoader.Factory, Configurati
+                 notebookEnginesModule,
+                 notebookTabModule,
+                 notebookWatchAppModule,
++                cameraRemoteModule,
+                 ringClientModule,
+                 textModelsModule,
+             )
+diff --git a/composeApp/src/androidMain/res/values/camera_remote.xml b/composeApp/src/androidMain/res/values/camera_remote.xml
+new file mode 100644
+index 000000000..deb16a2fc
+--- /dev/null
++++ b/composeApp/src/androidMain/res/values/camera_remote.xml
+@@ -0,0 +1,5 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <!-- The camera remote's phone screen; the watch shows the preview and takes the photos. -->
++    <string name="camera_remote_screen">Camera remote\n\nThe camera is controlled from your watch. Photos go to DCIM/Camera.\n\nPress Back to close it.</string>
++</resources>
+diff --git a/gradle/libs.versions.toml b/gradle/libs.versions.toml
+index 2fa12e744..eadf8b2cc 100644
+--- a/gradle/libs.versions.toml
++++ b/gradle/libs.versions.toml
+@@ -37,6 +37,7 @@ monitorVersion = "1.8.0"
+ androidXTestVersion = "1.7.0"
+ androidXRulesVersion = "1.7.0"
+ androidx-activityCompose = "1.13.0"
++androidx-camera = "1.7.0"
+ androidxWork = "2.12.0"
+ crashkios = "0.9.0"
+ androidx-lifecycle = "2.11.0"
+@@ -88,6 +89,8 @@ androidKotlinMultiplatformLibrary = { id = "com.android.kotlin.multiplatform.lib
+ androidLint = { id = "com.android.lint", version.ref = "agp" }
+ 
+ [libraries]
++androidx-camera-camera2 = { module = "androidx.camera:camera-camera2", version.ref = "androidx-camera" }
++androidx-camera-lifecycle = { module = "androidx.camera:camera-lifecycle", version.ref = "androidx-camera" }
+ # We need 1.10.x for floating action menu. 1.11.x alpha seems to be broken (search doesn't bring up keyboard)
+ compose-material3 = { module = "org.jetbrains.compose.material3:material3", version = "1.10.0-alpha05" }
+ backhandler = { module = "org.jetbrains.compose.ui:ui-backhandler", version.ref = "compose-multiplatform" }
+-- 
+2.55.0
+
