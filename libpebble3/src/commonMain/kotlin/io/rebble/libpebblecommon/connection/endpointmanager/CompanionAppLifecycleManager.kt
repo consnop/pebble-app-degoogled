@@ -4,8 +4,10 @@ import co.touchlab.kermit.Logger
 import com.anopticlabs.gravel.pkjs.NetworkDenyEnforcement
 import com.anopticlabs.gravel.pkjs.shouldRunPkjs
 import com.anopticlabs.gravel.watchapp.InjectedWatchAppCaptures
+import com.anopticlabs.gravel.watchapp.NativeWatchApp
 import com.anopticlabs.gravel.watchapp.WatchAppCaptures
 import com.anopticlabs.gravel.watchapp.relayWatchAppMessages
+import com.anopticlabs.gravel.watchapp.runNativeWatchApp
 import com.anopticlabs.gravel.watchapp.startAppSession
 import io.rebble.libpebblecommon.LibPebbleConfigFlow
 import io.rebble.libpebblecommon.connection.CompanionApp
@@ -91,6 +93,7 @@ class CompanionAppLifecycleManager(
                 // Gravel: the embedder's capture app is relayed instead of getting companion apps.
                 startAppSession(lockerEntry.id, watchAppCaptures,
                     relay = { relayCaptureApp(lockerEntry, it) },
+                    native = { runNativeApp(lockerEntry, it) },
                     companions = { handleNewRunningApp(lockerEntry) })
             }
         },
@@ -128,6 +131,26 @@ class CompanionAppLifecycleManager(
             relayWatchAppMessages(device.inboundAppMessages(lockerEntry.id), captures) { id ->
                 device.sendAppMessageResult(AppMessageResult.ACK(id))
             }
+        }
+    }
+
+    // Gravel: in the session scope, so stopping the session cancels the app.
+    private fun runNativeApp(lockerEntry: LockerEntry, app: NativeWatchApp) {
+        currentEntry = lockerEntry
+        val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
+            logger.e(throwable) { "Unhandled exception running ${lockerEntry.id}: ${throwable.message}" }
+        }
+        activeAppScope = connectionScope + Job() + CoroutineName("CompanionAppLifecycleManager-${lockerEntry.id}") + exceptionHandler
+        activeAppScope.launch {
+            runNativeWatchApp(
+                app,
+                device.inboundAppMessages(lockerEntry.id),
+                ack = { id -> device.sendAppMessageResult(AppMessageResult.ACK(id)) },
+                sendToWatch = { data ->
+                    val message = AppMessageData(device.transactionSequence.next(), lockerEntry.id, data)
+                    device.sendAppMessage(message) is AppMessageResult.ACK
+                },
+            )
         }
     }
 

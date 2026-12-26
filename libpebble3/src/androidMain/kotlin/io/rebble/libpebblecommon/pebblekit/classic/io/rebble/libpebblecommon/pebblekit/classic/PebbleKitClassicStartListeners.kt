@@ -27,7 +27,7 @@ private val logger = Logger.withTag("PebbleKitClassicStartListeners")
 
 /**
  * Fork: the exported START/STOP receivers are registered only while classic PebbleKit is on.
- * Gravel: requests naming a [refused] app, the embedder's capture app, are dropped.
+ * Gravel: requests naming a [refused] app, one the embedder handles itself, are dropped.
  */
 class PebbleKitClassicStartListeners(
     private val classicEnabled: Flow<Boolean>,
@@ -80,7 +80,7 @@ class PebbleKitClassicStartListeners(
             launchApp = libPebble::launchApp,
             stopApp = libPebble::stopApp,
             scope = coroutineScope,
-            refused = { uuid -> uuid == watchAppCaptures.captures?.appUuid },
+            refused = watchAppCaptures::claims,
         )
 
         internal fun classicEnabled(watchConfig: WatchConfigFlow): Flow<Boolean> =

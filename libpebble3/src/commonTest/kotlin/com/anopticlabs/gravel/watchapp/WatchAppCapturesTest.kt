@@ -67,14 +67,70 @@ class WatchAppCapturesTest {
     fun theCaptureAppIsRelayedAndNeverReachesTheCompanionPath() = runTest {
         val handler = Recorder()
         val log = mutableListOf<String>()
-        suspend fun start(uuid: Uuid, injected: InjectedWatchAppCaptures) =
-            startAppSession(uuid, injected, relay = { log += "relay:${it.appUuid}" }, companions = { log += "companions:$uuid" })
+        suspend fun start(uuid: Uuid, injected: InjectedWatchAppCaptures) = startAppSession(
+            uuid, injected,
+            relay = { log += "relay:${it.appUuid}" },
+            native = { log += "native:${it.appUuid}" },
+            companions = { log += "companions:$uuid" },
+        )
         val other = Uuid.parse("00000000-0000-0000-0000-0000000000aa")
 
         start(app, InjectedWatchAppCaptures(handler))
         start(other, InjectedWatchAppCaptures(handler))
         start(app, InjectedWatchAppCaptures(null))
         assertEquals(listOf("relay:$app", "companions:$other", "companions:$app"), log)
+    }
+
+    private class NativeRecorder(override val appUuid: Uuid) : NativeWatchApp {
+        override suspend fun run(link: NativeWatchAppLink) = Unit
+    }
+
+    @Test
+    fun aNativeAppIsRunInPlaceOfItsCompanionApps() = runTest {
+        val log = mutableListOf<String>()
+        val camera = Uuid.parse("c89a4732-d926-47e8-9a2f-28ca50616f24")
+        val other = Uuid.parse("00000000-0000-0000-0000-0000000000aa")
+        val injected = InjectedWatchAppCaptures(Recorder(), listOf(NativeRecorder(camera)))
+        for (uuid in listOf(camera, app, other)) {
+            startAppSession(
+                uuid, injected,
+                relay = { log += "relay:${it.appUuid}" },
+                native = { log += "native:${it.appUuid}" },
+                companions = { log += "companions:$uuid" },
+            )
+        }
+        assertEquals(listOf("native:$camera", "relay:$app", "companions:$other"), log)
+        assertTrue(injected.claims(camera) && injected.claims(app))
+        assertFalse(injected.claims(other), "PebbleKit may still start an app no one claims")
+        assertFalse(InjectedWatchAppCaptures(null).claims(app))
+    }
+
+    @Test
+    fun aNativeAppTakesEachMessageAckedAndSendsThroughTheLink() = runTest {
+        val log = mutableListOf<String>()
+        val messages = flowOf(
+            AppMessageData(7u, app, mapOf(1 to 1)),
+            AppMessageData(8u, app, mapOf(1 to 2)),
+        )
+        val nativeApp = object : NativeWatchApp {
+            override val appUuid = app
+            override suspend fun run(link: NativeWatchAppLink) {
+                link.inbound.collect { data ->
+                    log += "took:${data[1]}"
+                    log += "sent:${link.send(mapOf(2 to data[1]!!))}"
+                }
+            }
+        }
+        runNativeWatchApp(
+            nativeApp, messages,
+            ack = { id -> log += "ack:$id" },
+            sendToWatch = { data -> log += "send:${data[2]}"; data[2] == 1 },
+        )
+        assertEquals(
+            listOf("ack:7", "took:1", "send:1", "sent:true", "ack:8", "took:2", "send:2", "sent:false"),
+            log,
+            "each message is ACKed before the app sees it, and a send reports the watch's answer",
+        )
     }
 
     @Test

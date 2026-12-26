@@ -9,6 +9,7 @@ import com.anopticlabs.gravel.locker.UnboundPbwDownloadGate
 import com.anopticlabs.gravel.pkjs.UnreportedNetworkDenyEnforcement
 import com.anopticlabs.gravel.pkjs.NetworkDenyEnforcement
 import com.anopticlabs.gravel.watchapp.InjectedWatchAppCaptures
+import com.anopticlabs.gravel.watchapp.NativeWatchApp
 import com.anopticlabs.gravel.watchapp.WatchAppCaptures
 import io.rebble.libpebblecommon.ErrorTracker
 import io.rebble.libpebblecommon.Housekeeping
@@ -561,12 +562,14 @@ class LibPebble3(
             // Gravel: an embedder that reports nothing gets no PebbleKit JS for network-denied apps.
             networkDenyEnforcement: NetworkDenyEnforcement = UnreportedNetworkDenyEnforcement,
             watchAppCaptures: WatchAppCaptures? = null,
+            // Gravel: watch apps the embedder runs itself over AppMessage.
+            nativeWatchApps: List<NativeWatchApp> = emptyList(),
             // Gravel: see PbwDownloadGate.
             pbwDownloadGate: PbwDownloadGate = UnboundPbwDownloadGate,
         ): LibPebble {
             koin = initKoin(
                 defaultConfig, webServices, appContext, tokenProvider, proxyTokenProvider, transcriptionProvider,
-                injectedPKJSHttpInterceptors, networkDenyEnforcement, InjectedWatchAppCaptures(watchAppCaptures),
+                injectedPKJSHttpInterceptors, networkDenyEnforcement, InjectedWatchAppCaptures(watchAppCaptures, nativeWatchApps),
                 pbwDownloadGate,
             )
             // Reads the persisted config (not defaultConfig), but must still precede anything that

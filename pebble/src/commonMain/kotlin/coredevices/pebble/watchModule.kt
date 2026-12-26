@@ -16,6 +16,7 @@ import com.anopticlabs.gravel.ui.AppSetupSpeech
 import com.anopticlabs.gravel.ui.NotebookSetupViewModel
 import com.anopticlabs.gravel.ui.SetupSpeech
 import com.anopticlabs.gravel.ui.TextModelsViewModel
+import com.anopticlabs.gravel.watchapp.NativeWatchApp
 import coredevices.pebble.health.createPlatformHealthManager
 import coredevices.pebble.account.BootConfigProvider
 import coredevices.pebble.account.FirestoreKnownWatchesDao
@@ -135,6 +136,8 @@ val watchModule = module {
             networkDenyEnforcement = getOrNull() ?: UnreportedNetworkDenyEnforcement,
             // Gravel: the Notebook watch app, where the platform's app module binds it.
             watchAppCaptures = getOrNull(),
+            // Gravel: the native watch apps the platform's app modules bind (the camera remote).
+            nativeWatchApps = getAll<NativeWatchApp>(),
             // Gravel: bound in utilModule.
             pbwDownloadGate = get(),
         )
