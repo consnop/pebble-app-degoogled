@@ -1,0 +1,211 @@
+From 04857b235e76e8192505e0c5875e024fd215a07c Mon Sep 17 00:00:00 2001
+From: consnop <consnop@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 10:30:43 +0100
+Subject: [PATCH 12/13] Let native watch apps keep timeline pins
+
+syncPins() makes a list of pins the only ones of a watch app, and a native watch app answers the actions of its own pins.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../gravel/watchapp/WatchAppCaptures.kt       | 13 +++++++
+ .../connection/FakeLibPebble.kt               |  3 ++
+ .../libpebblecommon/connection/LibPebble.kt   |  6 ++++
+ .../timeline/TimelineActionManager.kt         |  5 ++-
+ .../libpebblecommon/timeline/TimelineApi.kt   | 26 +++++++++++++-
+ .../timeline/PinChangesTest.kt                | 34 +++++++++++++++++++
+ 6 files changed, 85 insertions(+), 2 deletions(-)
+ create mode 100644 libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/timeline/PinChangesTest.kt
+
+diff --git a/libpebble3/src/commonMain/kotlin/com/anopticlabs/gravel/watchapp/WatchAppCaptures.kt b/libpebble3/src/commonMain/kotlin/com/anopticlabs/gravel/watchapp/WatchAppCaptures.kt
+index a11540478..98347995b 100644
+--- a/libpebble3/src/commonMain/kotlin/com/anopticlabs/gravel/watchapp/WatchAppCaptures.kt
++++ b/libpebble3/src/commonMain/kotlin/com/anopticlabs/gravel/watchapp/WatchAppCaptures.kt
+@@ -1,8 +1,11 @@
+ package com.anopticlabs.gravel.watchapp
+ 
+ import co.touchlab.kermit.Logger
++import io.rebble.libpebblecommon.database.entity.BaseAction
++import io.rebble.libpebblecommon.database.entity.TimelinePin
+ import io.rebble.libpebblecommon.services.appmessage.AppMessageData
+ import io.rebble.libpebblecommon.services.appmessage.AppMessageDictionary
++import io.rebble.libpebblecommon.services.blobdb.TimelineActionResult
+ import io.rebble.libpebblecommon.voice.VoiceEncoderInfo
+ import kotlinx.coroutines.CancellationException
+ import kotlinx.coroutines.flow.Flow
+@@ -39,6 +42,12 @@ interface NativeWatchApp {
+ 
+     /** Runs while [appUuid] is the watch's running app; cancelled when the app stops or the watch disconnects. */
+     suspend fun run(link: NativeWatchAppLink)
++
++    /**
++     * Carries out [action], picked on the watch for [pin], one of this app's timeline pins. The app
++     * need not be running. Null if it doesn't know the action.
++     */
++    suspend fun onPinAction(pin: TimelinePin, action: BaseAction): TimelineActionResult? = null
+ }
+ 
+ /** The running [NativeWatchApp]'s AppMessage link. */
+@@ -60,6 +69,10 @@ class InjectedWatchAppCaptures(
+ ) {
+     /** Whether the embedder handles [appUuid] itself, so no one else may start a session for it. */
+     fun claims(appUuid: Uuid): Boolean = captures?.appUuid == appUuid || nativeApps.any { it.appUuid == appUuid }
++
++    /** Has the native app [pin] belongs to carry out [action]; null if there is none or it doesn't know the action. */
++    suspend fun onPinAction(pin: TimelinePin, action: BaseAction): TimelineActionResult? =
++        nativeApps.firstOrNull { it.appUuid == pin.content.parentId }?.onPinAction(pin, action)
+ }
+ 
+ /**
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/FakeLibPebble.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/FakeLibPebble.kt
+index 89dd41b81..91f004e0a 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/FakeLibPebble.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/FakeLibPebble.kt
+@@ -505,6 +505,9 @@ class FakeLibPebble : LibPebble {
+     override fun delete(pinUuid: Uuid) {
+     }
+ 
++    override suspend fun syncPins(parentId: Uuid, pins: List<TimelinePin>) {
++    }
++
+     override fun vibePatterns(): Flow<List<VibePattern>> {
+         return flow {
+             emit(
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/LibPebble.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/LibPebble.kt
+index 730082394..32c16c9ac 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/LibPebble.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/LibPebble.kt
+@@ -218,6 +218,12 @@ interface Weather {
+ interface Timeline {
+     fun insertOrReplace(pin: TimelinePin)
+     fun delete(pinUuid: Uuid)
++
++    /**
++     * Gravel: makes [pins] the only pins of the watch app [parentId], telling them apart by their
++     * backingId. An app that isn't in the locker gets none.
++     */
++    suspend fun syncPins(parentId: Uuid, pins: List<TimelinePin>)
+ }
+ 
+ interface Errors {
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/timeline/TimelineActionManager.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/timeline/TimelineActionManager.kt
+index 8559d8e33..60dda32eb 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/timeline/TimelineActionManager.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/timeline/TimelineActionManager.kt
+@@ -1,6 +1,7 @@
+ package io.rebble.libpebblecommon.connection.endpointmanager.timeline
+ 
+ import co.touchlab.kermit.Logger
++import com.anopticlabs.gravel.watchapp.InjectedWatchAppCaptures
+ import io.rebble.libpebblecommon.SystemAppIDs.CALENDAR_APP_UUID
+ import io.rebble.libpebblecommon.calendar.PlatformCalendarActionHandler
+ import io.rebble.libpebblecommon.database.dao.TimelineNotificationRealDao
+@@ -37,6 +38,7 @@ class TimelineActionManager(
+     private val actionOverrides: ActionOverrides,
+     private val pinDao: TimelinePinRealDao,
+     private val reminderDao: TimelineReminderRealDao,
++    private val watchAppCaptures: InjectedWatchAppCaptures,
+ ) {
+     companion object {
+         private val logger = Logger.withTag(TimelineActionManager::class.simpleName!!)
+@@ -69,7 +71,8 @@ class TimelineActionManager(
+                 )
+             }
+             pin.content.parentId == CALENDAR_APP_UUID -> calendarActionHandler(pin, action)
+-            else -> failedResult()
++            // Gravel: a pin of a watch app the embedder runs itself
++            else -> watchAppCaptures.onPinAction(pin, action) ?: failedResult()
+         }
+     }
+ 
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/timeline/TimelineApi.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/timeline/TimelineApi.kt
+index b0f4b8c7c..73ccd0e8a 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/timeline/TimelineApi.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/timeline/TimelineApi.kt
+@@ -1,6 +1,7 @@
+ package io.rebble.libpebblecommon.timeline
+ 
+ import io.rebble.libpebblecommon.connection.Timeline
++import io.rebble.libpebblecommon.database.dao.LockerEntryRealDao
+ import io.rebble.libpebblecommon.database.dao.TimelinePinRealDao
+ import io.rebble.libpebblecommon.database.entity.TimelinePin
+ import io.rebble.libpebblecommon.di.LibPebbleCoroutineScope
+@@ -9,6 +10,7 @@ import kotlin.uuid.Uuid
+ 
+ class TimelineApi(
+     private val timelinePinRealDao: TimelinePinRealDao,
++    private val lockerEntryDao: LockerEntryRealDao,
+     private val libPebbleCoroutineScope: LibPebbleCoroutineScope,
+ ) : Timeline {
+     override fun insertOrReplace(pin: TimelinePin) {
+@@ -22,4 +24,26 @@ class TimelineApi(
+             timelinePinRealDao.markForDeletion(pinUuid)
+         }
+     }
+-}
+\ No newline at end of file
++
++    // Gravel
++    override suspend fun syncPins(parentId: Uuid, pins: List<TimelinePin>) {
++        val wanted = if (lockerEntryDao.getEntry(parentId) == null) emptyList() else pins
++        val changes = pinChanges(timelinePinRealDao.getPinsForWatchapp(parentId), wanted)
++        if (changes.insert.isNotEmpty()) timelinePinRealDao.insertOrReplace(changes.insert)
++        if (changes.delete.isNotEmpty()) timelinePinRealDao.markAllForDeletion(changes.delete)
++    }
++}
++
++internal data class PinChanges(val insert: List<TimelinePin>, val delete: List<Uuid>)
++
++/** What turns [existing] into [wanted]. Pins with the same backingId are the same one and keep its id. */
++internal fun pinChanges(existing: List<TimelinePin>, wanted: List<TimelinePin>): PinChanges {
++    val known = existing.groupBy { it.backingId }
++    val insert = wanted.mapNotNull { pin ->
++        val old = known[pin.backingId]?.first() ?: return@mapNotNull pin
++        pin.copy(itemId = old.itemId).takeIf { it.recordHashCode() != old.recordHashCode() }
++    }
++    val backingIds = wanted.mapTo(HashSet()) { it.backingId }
++    val kept = known.filterKeys { it in backingIds }.values.mapTo(HashSet()) { it.first().itemId }
++    return PinChanges(insert, existing.map { it.itemId }.filter { it !in kept })
++}
+diff --git a/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/timeline/PinChangesTest.kt b/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/timeline/PinChangesTest.kt
+new file mode 100644
+index 000000000..cc3f484a6
+--- /dev/null
++++ b/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/timeline/PinChangesTest.kt
+@@ -0,0 +1,34 @@
++package io.rebble.libpebblecommon.timeline
++
++import io.rebble.libpebblecommon.database.entity.TimelinePin
++import io.rebble.libpebblecommon.database.entity.buildTimelinePin
++import kotlin.test.Test
++import kotlin.test.assertEquals
++import kotlin.time.Instant
++import kotlin.uuid.Uuid
++
++class PinChangesTest {
++    private val app = Uuid.parse("1c9da94b-ab03-43e2-83e1-38409d55d9b7")
++
++    private fun pin(key: String, name: String = key) = buildTimelinePin(app, Instant.fromEpochSeconds(1000)) {
++        backingId = key
++        attributes { title { name } }
++    }
++
++    @Test
++    fun onlyNewAndChangedPinsAreWrittenAndChangedOnesKeepTheirId() {
++        val same = pin("same")
++        val renamed = pin("renamed", "before")
++        val gone = pin("gone")
++        val changes = pinChanges(listOf(same, renamed, gone), listOf(pin("same"), pin("renamed", "after"), pin("new")))
++        assertEquals(listOf<String?>("renamed", "new"), changes.insert.map { it.backingId })
++        assertEquals(renamed.itemId, changes.insert.first().itemId)
++        assertEquals(listOf(gone.itemId), changes.delete)
++    }
++
++    @Test
++    fun withoutWantedPinsAllGo() {
++        val pins = listOf(pin("a"), pin("b"))
++        assertEquals(PinChanges(emptyList<TimelinePin>(), pins.map { it.itemId }), pinChanges(pins, emptyList()))
++    }
++}
+-- 
+2.55.0
+

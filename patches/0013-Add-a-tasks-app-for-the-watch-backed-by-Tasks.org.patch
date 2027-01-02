@@ -1,50 +1,32 @@
-From 624a826b48771365602ca421462222d752cc0bbe Mon Sep 17 00:00:00 2001
+From e1ec35452da7983cd02fe02418017686030def2d Mon Sep 17 00:00:00 2001
 From: consnop <consnop@users.noreply.github.com>
-Date: Sun, 27 Dec 2026 14:24:02 +0100
-Subject: [PATCH] Add a tasks app for the watch, backed by Tasks.org
+Date: Sat, 2 Jan 2027 10:31:57 +0100
+Subject: [PATCH 13/13] Add a tasks app for the watch, backed by Tasks.org
 
-While the tasks watch app (UUID 1c9da94b-...-38409d55d9b7) runs, Gravel sends
-it the task lists, open tasks with their subtasks and the tasks completed
-last, and takes changes back: completing, reopening, and new tasks and
-subtasks from dictation. The tasks are those in Tasks.org on the phone, read
-and changed through its content provider API (15.12 and later), so Gravel
-holds no server address or password and needs no network for this; syncing
-is up to Tasks.org and to apps such as DAVx5. The watch app is in the consnop
-pebble workspace (apps/tasks); its screens come from felixcrafter54's CalDAV
-Tasks (GPL-3.0), which needs the plugins of the Pebble app that Gravel lacks.
-
-A completed task stays in the list on the watch until the list is left. The
-watch repeats a message whose answer got lost, so changes and new tasks carry
-a time by which a repetition is told: completing a repeating task moves it on
-to its next occurrence, which must not happen twice. Undoing that on the watch
-puts the dates back.
-
-Gravel gets the runtime permissions org.tasks.permission.READ_TASKS and
-WRITE_TASKS. When they are missing the watch says so and the phone shows
-Android's permission dialog, from a translucent activity of its own.
-
-Any watch app can declare the UUID. One that does can read and change the
-tasks once access was given; like the camera remote it has no PebbleKit JS
-side here to send them anywhere.
+Lists, today and high priority across all lists, due dates, priorities, notes, deleting, and due tasks in the timeline.
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
  androidApp/src/main/AndroidManifest.xml       |  14 +
- .../gravel/tasks/TasksRemoteTest.kt           | 246 ++++++++++
- .../anopticlabs/gravel/tasks/TasksOrgStore.kt | 157 +++++++
+ .../gravel/tasks/TasksRemoteTest.kt           | 387 ++++++++++++
+ .../anopticlabs/gravel/tasks/TasksOrgStore.kt | 224 +++++++
  .../gravel/tasks/TasksPermissionActivity.kt   |  25 +
- .../anopticlabs/gravel/tasks/TasksRemote.kt   | 441 ++++++++++++++++++
- .../gravel/tasks/TasksRemoteModule.kt         |  22 +
- .../coredevices/coreapp/MainApplication.kt    |   2 +
- 7 files changed, 907 insertions(+)
+ .../anopticlabs/gravel/tasks/TasksRemote.kt   | 575 ++++++++++++++++++
+ .../gravel/tasks/TasksRemoteModule.kt         |  27 +
+ .../anopticlabs/gravel/tasks/TasksTimeline.kt | 126 ++++
+ .../gravel/tasks/TimelineSetting.kt           |  23 +
+ .../coredevices/coreapp/MainApplication.kt    |   7 +
+ 9 files changed, 1408 insertions(+)
  create mode 100644 composeApp/src/androidHostTest/kotlin/com/anopticlabs/gravel/tasks/TasksRemoteTest.kt
  create mode 100644 composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/tasks/TasksOrgStore.kt
  create mode 100644 composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/tasks/TasksPermissionActivity.kt
  create mode 100644 composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/tasks/TasksRemote.kt
  create mode 100644 composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/tasks/TasksRemoteModule.kt
+ create mode 100644 composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/tasks/TasksTimeline.kt
+ create mode 100644 composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/tasks/TimelineSetting.kt
 
 diff --git a/androidApp/src/main/AndroidManifest.xml b/androidApp/src/main/AndroidManifest.xml
-index 708eb904f..3e3316775 100644
+index 708eb904f..da8b702b8 100644
 --- a/androidApp/src/main/AndroidManifest.xml
 +++ b/androidApp/src/main/AndroidManifest.xml
 @@ -4,6 +4,12 @@
@@ -64,12 +46,12 @@ index 708eb904f..3e3316775 100644
              android:launchMode="singleInstance"
              android:taskAffinity="com.anopticlabs.gravel.camera"
              android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize" />
-+        <!-- Gravel: asks for access to Tasks.org when the tasks watch app needs it; shows only that dialog. -->
++        <!-- Gravel: asks for access to Tasks.org when the tasks watch app needs it; shows only that dialog. The
++             standard launch mode: starting it again brings the dialog to the front, where singleTask would close it. -->
 +        <activity
 +            android:name="com.anopticlabs.gravel.tasks.TasksPermissionActivity"
 +            android:exported="false"
 +            android:excludeFromRecents="true"
-+            android:launchMode="singleTask"
 +            android:taskAffinity="com.anopticlabs.gravel.tasks"
 +            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
          <activity
@@ -77,25 +59,36 @@ index 708eb904f..3e3316775 100644
              android:noHistory="true"
 diff --git a/composeApp/src/androidHostTest/kotlin/com/anopticlabs/gravel/tasks/TasksRemoteTest.kt b/composeApp/src/androidHostTest/kotlin/com/anopticlabs/gravel/tasks/TasksRemoteTest.kt
 new file mode 100644
-index 000000000..f2722fbf9
+index 000000000..d40918c2c
 --- /dev/null
 +++ b/composeApp/src/androidHostTest/kotlin/com/anopticlabs/gravel/tasks/TasksRemoteTest.kt
-@@ -0,0 +1,246 @@
+@@ -0,0 +1,387 @@
 +package com.anopticlabs.gravel.tasks
 +
 +import com.anopticlabs.gravel.watchapp.NativeWatchAppLink
 +import io.rebble.libpebblecommon.services.appmessage.AppMessageDictionary
++import io.rebble.libpebblecommon.connection.Timeline
++import io.rebble.libpebblecommon.database.entity.TimelinePin
++import io.rebble.libpebblecommon.packets.blobdb.TimelineItem
++import java.time.LocalDate
++import java.time.ZoneId
 +import kotlin.test.Test
 +import kotlin.test.assertContentEquals
 +import kotlin.test.assertEquals
++import kotlin.test.assertFalse
++import kotlin.test.assertNull
 +import kotlin.test.assertTrue
++import kotlin.time.Instant
++import kotlin.uuid.Uuid
 +import kotlinx.coroutines.channels.Channel
 +import kotlinx.coroutines.flow.Flow
 +import kotlinx.coroutines.flow.MutableSharedFlow
++import kotlinx.coroutines.flow.MutableStateFlow
 +import kotlinx.coroutines.flow.receiveAsFlow
 +import kotlinx.coroutines.launch
 +import kotlinx.coroutines.test.StandardTestDispatcher
 +import kotlinx.coroutines.test.TestScope
++import kotlinx.coroutines.test.TestResult
 +import kotlinx.coroutines.test.advanceTimeBy
 +import kotlinx.coroutines.test.runCurrent
 +import kotlinx.coroutines.test.runTest
@@ -120,14 +113,19 @@ index 000000000..f2722fbf9
 +            var at = 0
 +            while (at < data.size) {
 +                fun byte(i: Int) = data[at + i].toInt() and 255
-+                val length = byte(7)
++                fun int(i: Int) = byte(i) or (byte(i + 1) shl 8) or (byte(i + 2) shl 16) or (byte(i + 3) shl 24)
++                val length = byte(11)
 +                rows += WatchItem(
-+                    key = byte(0) or (byte(1) shl 8) or (byte(2) shl 16) or (byte(3) shl 24),
-+                    parent = (byte(4) or (byte(5) shl 8)).toShort().toInt(),
-+                    done = byte(6) and 1 != 0,
-+                    title = data.decodeToString(at + 8, at + 8 + length),
++                    key = int(0),
++                    parent = (byte(8) or (byte(9) shl 8)).toShort().toInt(),
++                    done = byte(10) and 1 != 0,
++                    title = data.decodeToString(at + 12, at + 12 + length),
++                    due = int(4),
++                    priority = byte(10) shr 4,
++                    repeats = byte(10) and 4 != 0,
++                    hasNotes = byte(10) and 2 != 0,
 +                )
-+                at += 8 + length
++                at += 12 + length
 +            }
 +            return rows
 +        }
@@ -150,23 +148,48 @@ index 000000000..f2722fbf9
 +
 +        override fun openTasks(listId: Long): List<TaskRow> {
 +            check()
-+            return subtree(rows.values.filter { it.parentId == 0L && it.completedAt == 0L })
++            val open = rows.values.filter { it.completedAt == 0L }
++            return subtree(
++                when (listId) {
++                    SmartList.TODAY -> open.filter { it.due != NO_DUE }
++                    SmartList.HIGH_PRIORITY -> open.filter { it.priority == HIGH_PRIORITY }
++                    else -> open.filter { it.parentId == 0L }
++                },
++            )
 +        }
 +
 +        override fun completedTasks(listId: Long) = subtree(rows.values.filter { it.parentId == 0L && it.completedAt != 0L })
 +        override fun families(ids: Collection<Long>) =
 +            subtree(ids.mapNotNull { rows[it] }.map { rows[it.parentId] ?: it }.distinct())
++        override fun withSubtasks(ids: Collection<Long>) = subtree(ids.mapNotNull { rows[it] })
++        override fun dueFrom(day: Long, limit: Int) =
++            rows.values.filter { it.completedAt == 0L && it.due >= dueCode(day, null) }.sortedBy { it.due }.take(limit)
 +        override fun task(id: Long) = rows[id]
++
++        override fun setDue(id: Long, due: Int) {
++            check()
++            rows[id] = rows.getValue(id).copy(due = due)
++        }
++
++        override fun setPriority(id: Long, priority: Int) {
++            check()
++            rows[id] = rows.getValue(id).copy(priority = priority)
++        }
++
++        override fun delete(id: Long) {
++            check()
++            rows.keys.removeAll(subtree(listOfNotNull(rows[id])).map { it.id }.toSet())
++        }
 +
 +        override fun setCompleted(id: Long, completed: Boolean, restore: TaskOccurrence?) {
 +            check()
 +            val task = rows.getValue(id)
 +            if (completed) completions++
 +            rows[id] = when {
-+                restore != null -> task.copy(completedAt = 0, dueAt = restore.dueDate, occurrence = restore)
++                restore != null -> task.copy(completedAt = 0, due = restore.dueDate.toInt(), occurrence = restore)
 +                completed && task.occurrence != null -> { // moves on by a day
-+                    val due = task.dueAt + DAY
-+                    task.copy(dueAt = due, occurrence = task.occurrence.copy(dueDate = due))
++                    val due = task.due + DAY
++                    task.copy(due = due, occurrence = task.occurrence.copy(dueDate = due.toLong()))
 +                }
 +                else -> task.copy(completedAt = if (completed) 1000L + completions else 0)
 +            }
@@ -182,7 +205,8 @@ index 000000000..f2722fbf9
 +
 +    private class Setup(val scope: TestScope, val store: FakeStore) {
 +        var asked = 0
-+        val remote = TasksRemote(store, { asked++ }, StandardTestDispatcher(scope.testScheduler))
++        var timeline: Boolean? = null
++        val remote = TasksRemote(store, { asked++ }, { timeline = it }, StandardTestDispatcher(scope.testScheduler))
 +        val link = FakeLink()
 +
 +        init {
@@ -201,13 +225,16 @@ index 000000000..f2722fbf9
 +
 +        fun open(list: Int, view: Int = TasksView.OPEN) = watch(TasksKeys.OPEN_LIST to list, TasksKeys.VIEW to view.toUByte())
 +
-+        fun change(task: Int, done: Boolean, time: Int, link: FakeLink = this.link) = watch(
-+            TasksKeys.TASK to task, TasksKeys.LIST to 1, TasksKeys.FIELD to 0.toUByte(),
-+            TasksKeys.VALUE to (if (done) 1 else 0).toUByte(), TasksKeys.TIME to time, link = link,
++        fun change(task: Int, done: Boolean, time: Int, link: FakeLink = this.link, list: Int = 1) =
++            set(task, TaskField.DONE, if (done) 1 else 0, time, link, list)
++
++        fun set(task: Int, field: Int, value: Int, time: Int = 1, link: FakeLink = this.link, list: Int = 1) = watch(
++            TasksKeys.TASK to task, TasksKeys.LIST to list, TasksKeys.FIELD to field.toUByte(),
++            TasksKeys.VALUE to value, TasksKeys.TIME to time, link = link,
 +        )
 +    }
 +
-+    private fun test(vararg tasks: TaskRow, block: Setup.() -> Unit) = runTest {
++    private fun test(vararg tasks: TaskRow, block: suspend Setup.() -> Unit): TestResult = runTest {
 +        val store = FakeStore()
 +        tasks.forEach { store.rows[it.id] = it }
 +        Setup(this, store).block()
@@ -217,18 +244,20 @@ index 000000000..f2722fbf9
 +    fun itsReadyMessageMakesTheWatchAskAndItGetsTheLists() = test {
 +        assertEquals(mapOf<Int, Any>(TasksKeys.READY to 1), link.sent.single())
 +        watch(TasksKeys.RELOAD to 1.toUByte())
-+        assertEquals(listOf("Home", "Work"), link.rows(TasksView.LISTS)?.map { it.title })
++        assertEquals(listOf("Today", "High priority", "Home", "Work"), link.rows(TasksView.LISTS)?.map { it.title })
 +    }
 +
 +    @Test
 +    fun tasksComeInOrderEachBeforeItsSubtasks() = test(
-+        TaskRow(1, 0, "undated"), TaskRow(2, 1, "sub", completedAt = 5), TaskRow(3, 0, "due", dueAt = 50),
-+        TaskRow(4, 0, "urgent", priority = 0), TaskRow(5, 0, "done", completedAt = 9),
++        TaskRow(1, 0, "undated"), TaskRow(2, 1, "sub", completedAt = 5), TaskRow(3, 0, "due", due = 50),
++        TaskRow(4, 0, "urgent", priority = HIGH_PRIORITY), TaskRow(5, 0, "done", completedAt = 9),
 +    ) {
-+        store.rows[1] = store.rows.getValue(1).copy(priority = 3)
 +        open(1)
 +        assertEquals(
-+            listOf(WatchItem(3, -1, false, "due"), WatchItem(4, -1, false, "urgent"), WatchItem(1, -1, false, "undated"), WatchItem(2, 2, true, "sub")),
++            listOf(
++                WatchItem(3, -1, false, "due", due = 50), WatchItem(4, -1, false, "urgent", priority = HIGH_PRIORITY),
++                WatchItem(1, -1, false, "undated"), WatchItem(2, 2, true, "sub"),
++            ),
 +            link.rows(TasksView.OPEN),
 +        )
 +    }
@@ -245,11 +274,11 @@ index 000000000..f2722fbf9
 +
 +    @Test
 +    fun aRepeatingTaskMovesOnOnceAndUndoingPutsItBack() = test(
-+        TaskRow(1, 0, "bins", dueAt = 10, occurrence = TaskOccurrence(10, 1, 0, 0, "FREQ=DAILY")),
++        TaskRow(1, 0, "bins", due = 10, occurrence = TaskOccurrence(10, 1, 0, 0, "FREQ=DAILY")),
 +    ) {
 +        open(1)
 +        change(1, done = true, time = 7)
-+        assertEquals(10 + DAY, store.rows.getValue(1).dueAt)
++        assertEquals(10 + DAY, store.rows.getValue(1).due)
 +        assertEquals(listOf(true), link.rows(TasksView.OPEN)?.map { it.done }, "it looks completed until the list is left")
 +
 +        // The answer got lost with the connection: the watch sends the same change in the next session
@@ -260,7 +289,7 @@ index 000000000..f2722fbf9
 +        assertTrue(second.sent.any { it[TasksKeys.TASK] == 1 && TasksKeys.ERROR !in it })
 +
 +        change(1, done = false, time = 8, link = second)
-+        assertEquals(10, store.rows.getValue(1).dueAt)
++        assertEquals(10, store.rows.getValue(1).due)
 +    }
 +
 +    @Test
@@ -281,7 +310,7 @@ index 000000000..f2722fbf9
 +        store.failure = null
 +        remote.permissionChanged()
 +        scope.runCurrent()
-+        assertEquals(2, link.rows(TasksView.LISTS)?.size)
++        assertEquals(4, link.rows(TasksView.LISTS)?.size)
 +    }
 +
 +    @Test
@@ -309,12 +338,106 @@ index 000000000..f2722fbf9
 +    }
 +
 +    @Test
++    fun dueDatesPrioritiesAndDeletingReachTheTasks() = test(TaskRow(1, 0, "a"), TaskRow(2, 1, "sub"), TaskRow(3, 0, "b")) {
++        open(1)
++        set(1, TaskField.DUE, 5000)
++        set(1, TaskField.PRIORITY, HIGH_PRIORITY)
++        assertEquals(WatchItem(1, -1, false, "a", due = 5000, priority = HIGH_PRIORITY), link.rows(TasksView.OPEN)?.first())
++        assertTrue(link.sent.any { it[TasksKeys.FIELD] == TaskField.DUE && it[TasksKeys.VALUE] == 5000 && TasksKeys.ERROR !in it })
++        repeat(2) { set(1, TaskField.DELETED, 1) } // the answer to the first one got lost
++        assertEquals(listOf("b"), link.rows(TasksView.OPEN)?.map { it.title })
++        assertFalse(link.sent.any { TasksKeys.ERROR in it })
++    }
++
++    @Test
++    fun theListsAcrossAllOthersShowASubtaskByItselfAndKeepItWhenCompleted() = test(
++        TaskRow(1, 0, "trip"), TaskRow(2, 1, "book the train", due = 50),
++    ) {
++        open(SmartList.TODAY.toInt())
++        assertEquals(listOf(WatchItem(2, -1, false, "book the train", due = 50)), link.rows(TasksView.OPEN))
++        change(2, done = true, time = 7, list = SmartList.TODAY.toInt())
++        assertEquals(listOf(WatchItem(2, -1, true, "book the train", due = 50)), link.rows(TasksView.OPEN))
++    }
++
++    @Test
++    fun theFullTextHasTheNotes() = test(TaskRow(1, 0, "a", notes = "call first\n")) {
++        open(1)
++        assertEquals(true, link.rows(TasksView.OPEN)?.single()?.hasNotes)
++        watch(TasksKeys.GET_TEXT to 1, TasksKeys.LIST to 1)
++        assertEquals("a\n\ncall first", link.sent.last()[TasksKeys.TEXT])
++    }
++
++    @Test
++    fun dueCodesGoThereAndBack() {
++        val zone = ZoneId.of("Europe/Berlin")
++        val day = LocalDate.of(2027, 7, 3)
++        val evening = dueCode(day.toEpochDay(), 18 * 60 + 15)
++        assertEquals(day.atTime(18, 15).atZone(zone).toInstant().toEpochMilli(), dueMillis(evening, zone))
++        assertEquals(evening, dueCode(dueMillis(evening, zone), allDay = false, zone))
++        val whole = dueCode(day.toEpochDay(), null)
++        assertTrue(isAllDay(whole) && whole < dueCode(day.toEpochDay(), 0))
++        assertEquals(whole, dueCode(day.atTime(12, 0).atZone(zone).toInstant().toEpochMilli(), allDay = true, zone))
++        assertEquals(NO_DUE, dueCode(0, false, zone))
++        assertEquals(Instant.parse("2027-07-03T00:00:00Z"), pinTime(whole, zone))
++        assertEquals(Instant.parse("2027-07-03T16:15:00Z"), pinTime(evening, zone))
++    }
++
++    @Test
++    fun completingFromTheTimelineWorksOnceForEachOccurrence() = test(
++        TaskRow(1, 0, "bins", due = 1441 * 20000, occurrence = TaskOccurrence(1441L * 20000, 1, 0, 0, "FREQ=DAILY")),
++    ) {
++        val pin = pinOf(store.rows.getValue(1), "Home", ZoneId.systemDefault())
++        val (complete, open) = pin.content.actions
++        assertEquals(TimelineItem.Action.Type.OpenWatchapp, open.type)
++        assertNull(remote.onPinAction(pin, open))
++        assertEquals(true, remote.onPinAction(pin, complete)?.success)
++        assertEquals(false, remote.onPinAction(pin, complete)?.success, "the pin is of the occurrence before")
++        assertEquals(1, store.completions)
++    }
++
++    @Test
++    fun theTimelineFollowsTheTasksWhileItIsWanted() = test(TaskRow(1, 0, "a"), TaskRow(2, 0, "b", due = 1441 * 20000)) {
++        val shown = mutableListOf<List<String?>>()
++        val wanted = MutableStateFlow(false)
++        val fake = object : Timeline {
++            override fun insertOrReplace(pin: TimelinePin) = error("not used")
++            override fun delete(pinUuid: Uuid) = error("not used")
++            override suspend fun syncPins(parentId: Uuid, pins: List<TimelinePin>) {
++                shown += pins.map { it.backingId }
++            }
++        }
++        TasksTimeline(store, fake, wanted, StandardTestDispatcher(scope.testScheduler)) { LocalDate.ofEpochDay(20001) }
++            .start(scope.backgroundScope)
++        scope.advanceTimeBy(5000)
++        assertEquals(listOf<List<String?>>(emptyList()), shown)
++        wanted.value = true
++        scope.advanceTimeBy(5000)
++        assertEquals(listOf<String?>("2"), shown.last())
++        store.rows[1] = store.rows.getValue(1).copy(due = 1441 * 20001)
++        store.changes.tryEmit(Unit)
++        scope.advanceTimeBy(5000)
++        assertEquals(listOf<String?>("2", "1"), shown.last())
++        wanted.value = false
++        scope.advanceTimeBy(5000)
++        assertEquals(emptyList(), shown.last())
++    }
++
++    @Test
++    fun itPassesOnWhetherTheTimelineIsWanted() = test {
++        watch(TasksKeys.TIMELINE to 1.toUByte())
++        assertEquals(true, timeline)
++    }
++
++    @Test
 +    fun namesAreShortenedBetweenCharactersAndMessagesFitTheInbox() {
 +        assertEquals("abc", shorten(" abc ", 100))
 +        val short = shorten("ü".repeat(80), MAX_NAME)
 +        assertEquals("ü".repeat(48) + "…", short)
 +        assertEquals("🙂…", shorten("🙂🙂🙂", 10))
-+        assertContentEquals(byteArrayOf(1, 1, 0, 0, -1, -1, 1, 1, 'x'.code.toByte()), pack(WatchItem(257, -1, true, "x")))
++        assertContentEquals(
++            byteArrayOf(1, 1, 0, 0, 2, 1, 0, 0, -1, -1, 0x37, 1, 'x'.code.toByte()),
++            pack(WatchItem(257, -1, true, "x", due = 258, priority = HIGH_PRIORITY, repeats = true, hasNotes = true)),
++        )
 +
 +        val messages = itemMessages(TasksView.OPEN, 1, List(200) { WatchItem(it + 1, -1, false, "Task number $it") }, more = true)
 +        val chunks = messages.filter { TasksKeys.DATA in it }
@@ -324,15 +447,15 @@ index 000000000..f2722fbf9
 +    }
 +
 +    private companion object {
-+        const val DAY = 86_400_000L
++        const val DAY = 1441
 +    }
 +}
 diff --git a/composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/tasks/TasksOrgStore.kt b/composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/tasks/TasksOrgStore.kt
 new file mode 100644
-index 000000000..7ca608d2c
+index 000000000..e3b40460d
 --- /dev/null
 +++ b/composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/tasks/TasksOrgStore.kt
-@@ -0,0 +1,157 @@
+@@ -0,0 +1,224 @@
 +package com.anopticlabs.gravel.tasks
 +
 +import android.content.ContentResolver
@@ -343,6 +466,9 @@ index 000000000..7ca608d2c
 +import android.net.Uri
 +import android.os.Handler
 +import android.os.Looper
++import co.touchlab.kermit.Logger
++import java.time.LocalDate
++import java.time.ZoneId
 +import kotlinx.coroutines.channels.awaitClose
 +import kotlinx.coroutines.flow.Flow
 +import kotlinx.coroutines.flow.callbackFlow
@@ -368,12 +494,18 @@ index 000000000..7ca608d2c
 +    }.sortedWith(compareBy({ it.first }, { it.second.title.lowercase() })).map { it.second }
 +
 +    override fun openTasks(listId: Long): List<TaskRow> =
-+        withSubtasks(tasks("list_id" to "$listId", "completed" to "0")).map { it.row }
++        withSubtasks(tasks(*membersOf(listId), "completed" to "0")).map { it.row }
++
++    private fun membersOf(listId: Long): Array<Pair<String, String>> = when (listId) {
++        SmartList.TODAY -> arrayOf("due_after" to "0", "due_before" to "${LocalDate.now().plusDays(1)}")
++        SmartList.HIGH_PRIORITY -> arrayOf("priority" to PRIORITIES[HIGH_PRIORITY])
++        else -> arrayOf("list_id" to "$listId")
++    }
 +
 +    override fun completedTasks(listId: Long): List<TaskRow> {
 +        // The API doesn't sort by when a task was completed; the last change comes close
-+        val recent = tasks("list_id" to "$listId", "completed" to "1", "sort" to "modified", "sort_desc" to "1", limit = RECENT)
-+        val roots = recent.filter { it.row.parentId == 0L }.sortedByDescending { it.row.completedAt }.take(MAX_COMPLETED)
++        val recent = tasks(*membersOf(listId), "completed" to "1", "sort" to "modified", "sort_desc" to "1", limit = RECENT)
++        val roots = recent.filter { it.row.parentId == 0L || SmartList.isSmart(listId) }.sortedByDescending { it.row.completedAt }.take(MAX_COMPLETED)
 +        return withSubtasks(roots).map { it.row }
 +    }
 +
@@ -384,6 +516,12 @@ index 000000000..7ca608d2c
 +        }
 +        return withSubtasks(roots.distinctBy { it.row.id }).map { it.row }
 +    }
++
++    override fun withSubtasks(ids: Collection<Long>): List<TaskRow> = withSubtasks(byIds("_id", ids)).map { it.row }
++
++    override fun dueFrom(day: Long, limit: Int): List<TaskRow> =
++        // "due_after" is exclusive, and a task may be due at midnight
++        tasks("due_after" to "${LocalDate.ofEpochDay(day - 1)}T23:59:59", "completed" to "0", "sort" to "due", limit = limit).map { it.row }
 +
 +    override fun task(id: Long): TaskRow? = byIds("_id", listOf(id)).firstOrNull()?.row
 +
@@ -405,11 +543,57 @@ index 000000000..7ca608d2c
 +    override fun add(listId: Long, parentId: Long, title: String): Long = calling {
 +        val values = ContentValues().apply {
 +            put("title", title)
-+            put("list_id", listId)
-+            if (parentId != 0L) put("parent_id", parentId)
++            if (parentId != 0L) {
++                put("parent_id", parentId)
++                put("list_id", task(parentId)?.listId ?: throw TasksException(TasksError.GONE))
++            } else if (listId == SmartList.TODAY) { // without a list, it goes to the user's default one
++                put("due_date", "${LocalDate.now()}")
++                put("due_all_day", 1)
++            } else if (listId == SmartList.HIGH_PRIORITY) {
++                put("priority", PRIORITIES[HIGH_PRIORITY])
++            } else {
++                put("list_id", listId)
++            }
 +        }
 +        val uri = resolver.insert(TASKS, values) ?: throw TasksException(TasksError.NO_TASKS_APP)
 +        ContentUris.parseId(uri)
++    }
++
++    override fun setPriority(id: Long, priority: Int) =
++        update(id, ContentValues().apply { put("priority", PRIORITIES[priority]) })
++
++    override fun setDue(id: Long, due: Int) {
++        val timed = due != NO_DUE && !isAllDay(due)
++        update(
++            id,
++            ContentValues().apply {
++                put("due_date", dueMillis(due, ZoneId.systemDefault()))
++                put("due_all_day", if (due == NO_DUE || timed) 0 else 1)
++            },
++        )
++        // The API sets no reminders by itself, and a time is of little use without one
++        if (timed) {
++            try {
++                remindWhenDue(id)
++            } catch (e: Exception) {
++                logger.w(e) { "the task is due, but has no reminder" }
++            }
++        }
++    }
++
++    /** Unless the task has a reminder already. */
++    private fun remindWhenDue(id: Long) {
++        if (query(REMINDERS, arrayOf("_id"), "task_id" to "$id", "limit" to "1") { it.getLong(0) }.isNotEmpty()) return
++        val values = ContentValues().apply {
++            put("task_id", id)
++            put("type", "relative_due")
++            put("offset_ms", 0L)
++        }
++        calling { resolver.insert(REMINDERS, values) }
++    }
++
++    override fun delete(id: Long) {
++        calling { resolver.delete(ContentUris.withAppendedId(TASKS, id), null, null) }
 +    }
 +
 +    private fun update(id: Long, values: ContentValues) = calling {
@@ -433,8 +617,9 @@ index 000000000..7ca608d2c
 +        return found.values.toList()
 +    }
 +
-+    private fun tasks(vararg parameters: Pair<String, String>, limit: Int = MAX_ROWS): List<Task> =
-+        query(TASKS, TASK_COLUMNS, *parameters, "limit" to "$limit") { c ->
++    private fun tasks(vararg parameters: Pair<String, String>, limit: Int = MAX_ROWS): List<Task> {
++        val zone = ZoneId.systemDefault()
++        return query(TASKS, TASK_COLUMNS, *parameters, "limit" to "$limit") { c ->
 +            val recurrence = c.getString(5)
 +            Task(
 +                TaskRow(
@@ -442,8 +627,10 @@ index 000000000..7ca608d2c
 +                    parentId = c.getLong(1),
 +                    title = c.getString(2),
 +                    completedAt = c.getLong(3),
-+                    dueAt = c.getLong(6),
-+                    priority = PRIORITIES.indexOf(c.getString(4)).let { if (it < 0) PRIORITIES.size else it },
++                    due = dueCode(c.getLong(6), c.getInt(7) != 0, zone),
++                    priority = PRIORITIES.indexOf(c.getString(4)).coerceAtLeast(0),
++                    notes = c.getString(11),
++                    listId = c.getLong(12),
 +                    occurrence = if (recurrence.isNullOrEmpty()) {
 +                        null
 +                    } else {
@@ -453,6 +640,7 @@ index 000000000..7ca608d2c
 +                hasSubtasks = c.getInt(10) > 0,
 +            )
 +        }
++    }
 +
 +    private fun <T> query(
 +        collection: Uri,
@@ -475,14 +663,16 @@ index 000000000..7ca608d2c
 +    }
 +
 +    private companion object {
++        val logger = Logger.withTag("TasksOrgStore")
 +        val BASE: Uri = Uri.parse("content://org.tasks.api/v0")
 +        val TASKS: Uri = Uri.parse("content://org.tasks.api/v0/tasks")
++        val REMINDERS: Uri = Uri.parse("content://org.tasks.api/v0/reminders")
 +        val LISTS: Uri = Uri.parse("content://org.tasks.api/v0/lists")
 +        val TASK_COLUMNS = arrayOf(
 +            "_id", "parent_id", "title", "completed_at", "priority", "recurrence",
-+            "due_date", "due_all_day", "start_date", "start_all_day", "child_count",
++            "due_date", "due_all_day", "start_date", "start_all_day", "child_count", "notes", "list_id",
 +        )
-+        val PRIORITIES = listOf("high", "medium", "low", "none")
++        val PRIORITIES = listOf("none", "low", "medium", "high")
 +        const val MAX_ROWS = 1000
 +        const val RECENT = 200
 +        const val MAX_COMPLETED = 50
@@ -523,17 +713,25 @@ index 000000000..ead35224a
 +}
 diff --git a/composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/tasks/TasksRemote.kt b/composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/tasks/TasksRemote.kt
 new file mode 100644
-index 000000000..40e28f351
+index 000000000..18b48cb47
 --- /dev/null
 +++ b/composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/tasks/TasksRemote.kt
-@@ -0,0 +1,441 @@
+@@ -0,0 +1,575 @@
 +package com.anopticlabs.gravel.tasks
 +
 +import co.touchlab.kermit.Logger
 +import com.anopticlabs.gravel.camera.asWatchInt
 +import com.anopticlabs.gravel.watchapp.NativeWatchApp
 +import com.anopticlabs.gravel.watchapp.NativeWatchAppLink
++import io.rebble.libpebblecommon.database.entity.BaseAction
++import io.rebble.libpebblecommon.database.entity.TimelinePin
++import io.rebble.libpebblecommon.packets.blobdb.TimelineIcon
 +import io.rebble.libpebblecommon.services.appmessage.AppMessageDictionary
++import io.rebble.libpebblecommon.services.blobdb.TimelineActionResult
++import java.time.Instant
++import java.time.LocalDate
++import java.time.LocalTime
++import java.time.ZoneId
 +import kotlin.time.Duration.Companion.milliseconds
 +import kotlin.uuid.Uuid
 +import kotlinx.coroutines.CancellationException
@@ -577,6 +775,25 @@ index 000000000..40e28f351
 +    const val PARENT = 18
 +    const val REQUEST = 19
 +    const val TIME = 20
++    /** Watch: whether the user wants tasks with a due date in the timeline. */
++    const val TIMELINE = 21
++}
++
++/** What [TasksKeys.FIELD] says to change; [TasksKeys.VALUE] has the new value. Matches TaskField in items.h. */
++internal object TaskField {
++    const val DONE = 0
++    const val PRIORITY = 1
++    const val DUE = 2
++    const val DELETED = 3
++}
++
++/** The ids of the lists across all others. Match LIST_* in phone.h. */
++object SmartList {
++    /** Due today or overdue. */
++    const val TODAY = -1L
++    const val HIGH_PRIORITY = -2L
++
++    fun isSmart(listId: Long): Boolean = listId < 0
 +}
 +
 +internal object TasksView {
@@ -597,15 +814,17 @@ index 000000000..40e28f351
 +
 +data class TaskList(val id: Long, val title: String)
 +
-+/** [completedAt] is 0 for an open task, [parentId] 0 for one that is no subtask. */
++/** [completedAt] is 0 for an open task, [parentId] 0 for one that is no subtask, [due] as in [dueCode]. */
 +data class TaskRow(
 +    val id: Long,
 +    val parentId: Long,
 +    val title: String,
 +    val completedAt: Long = 0,
-+    val dueAt: Long = 0,
-+    /** 0 is the most urgent. */
++    val due: Int = NO_DUE,
++    /** From 0 for none to [HIGH_PRIORITY]. */
 +    val priority: Int = 0,
++    val notes: String = "",
++    val listId: Long = 0,
 +    /** What undoing the completion of a repeating task has to put back; null for one that doesn't repeat. */
 +    val occurrence: TaskOccurrence? = null,
 +)
@@ -619,11 +838,40 @@ index 000000000..40e28f351
 +    val recurrence: String,
 +)
 +
-+/** The phone's tasks. Every call may block; they fail with [TasksException]. */
++internal const val HIGH_PRIORITY = 3
++
++internal const val NO_DUE = 0
++private const val DUE_SLOTS = 1441 // the whole day and each of its minutes
++
++/**
++ * When a task is due, as the watch handles it: independent of the time zone, and sorting by time. The
++ * day counts from 1970-01-01; [minute] is that of the day, or null if the task is due all day. Matches due.h.
++ */
++internal fun dueCode(day: Long, minute: Int?): Int = (day * DUE_SLOTS).toInt() + if (minute == null) 0 else minute + 1
++
++internal fun dueCode(millis: Long, allDay: Boolean, zone: ZoneId): Int {
++    if (millis == 0L) return NO_DUE
++    val time = Instant.ofEpochMilli(millis).atZone(zone)
++    return dueCode(time.toLocalDate().toEpochDay(), if (allDay) null else time.hour * 60 + time.minute)
++}
++
++internal fun dueDay(due: Int): Long = (due / DUE_SLOTS).toLong()
++
++internal fun isAllDay(due: Int): Boolean = due % DUE_SLOTS == 0
++
++/** The moment the task is due, or that day begins. */
++internal fun dueMillis(due: Int, zone: ZoneId): Long {
++    if (due == NO_DUE) return 0
++    val time = if (isAllDay(due)) LocalTime.MIDNIGHT else LocalTime.ofSecondOfDay((due % DUE_SLOTS - 1) * 60L)
++    return LocalDate.ofEpochDay(dueDay(due)).atTime(time).atZone(zone).toInstant().toEpochMilli()
++}
++
++/** The phone's tasks. Every call may block; they fail with [TasksException]. List ids may be those of [SmartList]. */
 +interface TaskStore {
 +    /** Emits whenever tasks or lists changed, whoever changed them. Fails while the tasks can't be read. */
 +    val changes: Flow<Unit>
 +
++    /** The user's own lists. */
 +    fun lists(): List<TaskList>
 +
 +    /** The open tasks of a list and all subtasks of these, in the order to show them. */
@@ -635,12 +883,26 @@ index 000000000..40e28f351
 +    /** These tasks, as far as they still exist, with the tasks they belong to and all subtasks of those. */
 +    fun families(ids: Collection<Long>): List<TaskRow>
 +
++    /** These tasks, as far as they still exist, with all their subtasks. */
++    fun withSubtasks(ids: Collection<Long>): List<TaskRow>
++
++    /** Open tasks due on [day] (as in [dueCode]) or later, the next first; at most [limit]. */
++    fun dueFrom(day: Long, limit: Int): List<TaskRow>
++
 +    fun task(id: Long): TaskRow?
 +
 +    /** Completes or reopens a task; [restore] also puts a repeating one back to this occurrence. */
 +    fun setCompleted(id: Long, completed: Boolean, restore: TaskOccurrence? = null)
 +
-+    /** Returns the new task's id. */
++    /** [due] is as in [dueCode]. */
++    fun setDue(id: Long, due: Int)
++
++    fun setPriority(id: Long, priority: Int)
++
++    /** Deletes a task with all its subtasks, if it still exists. */
++    fun delete(id: Long)
++
++    /** Returns the new task's id. In a list across all others it gets what makes it belong there. */
 +    fun add(listId: Long, parentId: Long, title: String): Long
 +}
 +
@@ -654,10 +916,21 @@ index 000000000..40e28f351
 +internal const val MAX_DATA = 1000
 +
 +private const val FLAG_DONE = 1
-+private const val FLAG_SHORTENED = 2
++private const val FLAG_MORE = 2
++private const val FLAG_REPEATS = 4
++private const val PRIORITY_SHIFT = 4
 +
 +/** One row on the watch. [parent] is the index of the row it belongs to, which comes first, or -1. */
-+internal data class WatchItem(val key: Int, val parent: Int, val done: Boolean, val title: String)
++internal data class WatchItem(
++    val key: Int,
++    val parent: Int,
++    val done: Boolean,
++    val title: String,
++    val due: Int = NO_DUE,
++    val priority: Int = 0,
++    val repeats: Boolean = false,
++    val hasNotes: Boolean = false,
++)
 +
 +/** At most [maxBytes] of UTF-8, not cutting a character in half; with an ellipsis if anything is missing. */
 +internal fun shorten(text: String, maxBytes: Int): String {
@@ -684,13 +957,15 @@ index 000000000..40e28f351
 +internal fun pack(item: WatchItem): ByteArray {
 +    val short = shorten(item.title.replace(WHITESPACE, " "), MAX_NAME)
 +    val name = short.ifEmpty { "-" }.encodeToByteArray()
-+    val flags = (if (item.done) FLAG_DONE else 0) or (if (short != item.title.trim()) FLAG_SHORTENED else 0)
-+    val header = byteArrayOf(
-+        item.key.toByte(), (item.key shr 8).toByte(), (item.key shr 16).toByte(), (item.key shr 24).toByte(),
-+        item.parent.toByte(), (item.parent shr 8).toByte(), flags.toByte(), name.size.toByte(),
-+    )
-+    return header + name
++    val flags = (if (item.done) FLAG_DONE else 0) or
++        (if (item.hasNotes || short != item.title.trim()) FLAG_MORE else 0) or
++        (if (item.repeats) FLAG_REPEATS else 0) or
++        (item.priority shl PRIORITY_SHIFT)
++    return littleEndian(item.key) + littleEndian(item.due) +
++        byteArrayOf(item.parent.toByte(), (item.parent shr 8).toByte(), flags.toByte(), name.size.toByte()) + name
 +}
++
++private fun littleEndian(value: Int) = ByteArray(4) { (value shr (8 * it)).toByte() }
 +
 +private val WHITESPACE = Regex("\\s+")
 +
@@ -720,7 +995,16 @@ index 000000000..40e28f351
 +    val result = mutableListOf<WatchItem>()
 +    fun add(task: TaskRow, parent: Int) {
 +        val index = result.size
-+        result += WatchItem(task.id.toInt(), parent, task.completedAt != 0L, task.title)
++        result += WatchItem(
++            key = task.id.toInt(),
++            parent = parent,
++            done = task.completedAt != 0L,
++            title = task.title,
++            due = task.due,
++            priority = task.priority,
++            repeats = task.occurrence != null,
++            hasNotes = task.notes.isNotBlank(),
++        )
 +        children[task.id].orEmpty().forEach { add(it, index) }
 +    }
 +    children[0L].orEmpty().forEach { add(it, -1) }
@@ -729,15 +1013,21 @@ index 000000000..40e28f351
 +
 +/** Due first and undated last, then the most urgent, then the oldest. */
 +internal val OPEN_ORDER: Comparator<TaskRow> =
-+    compareBy<TaskRow> { if (it.dueAt == 0L) Long.MAX_VALUE else it.dueAt }.thenBy { it.priority }.thenBy { it.id }
++    compareBy<TaskRow> { if (it.due == NO_DUE) Int.MAX_VALUE else it.due }.thenByDescending { it.priority }.thenBy { it.id }
++
++/** Everything about a task that is text: its title, then its notes. */
++private fun fullText(task: TaskRow): String =
++    listOf(task.title, task.notes).map { it.trim() }.filter { it.isNotEmpty() }.joinToString("\n\n")
 +
 +/**
 + * The tasks watch app, run by Gravel itself: it shows and changes the tasks in [store]. When these
 + * may not be read, [askForPermission] is called, and [permissionChanged] is to be called after that.
++ * [timelineWanted] gets what the user chose on the watch about tasks in the timeline.
 + */
 +class TasksRemote(
 +    private val store: TaskStore,
 +    private val askForPermission: () -> Unit,
++    private val timelineWanted: (Boolean) -> Unit = {},
 +    private val io: CoroutineDispatcher = Dispatchers.IO,
 +) : NativeWatchApp {
 +    override val appUuid: Uuid = TASKS_REMOTE_UUID
@@ -831,10 +1121,11 @@ index 000000000..40e28f351
 +                        showLists()
 +                    }
 +                }
++                TasksKeys.TIMELINE in data -> timelineWanted(int(TasksKeys.TIMELINE) != 0L)
 +                TasksKeys.GET_TEXT in data -> {
 +                    val id = int(TasksKeys.GET_TEXT)
-+                    val title = attempt { store.task(id) }.getOrNull()?.title ?: return
-+                    send(mapOf(TasksKeys.TASK to id.toInt(), TasksKeys.TEXT to shorten(title, MAX_DATA)))
++                    val task = attempt { store.task(id) }.getOrNull() ?: return
++                    send(mapOf(TasksKeys.TASK to id.toInt(), TasksKeys.TEXT to shorten(fullText(task), MAX_DATA)))
 +                }
 +                TasksKeys.ADD_TASK in data -> {
 +                    val request = int(TasksKeys.REQUEST)
@@ -849,10 +1140,17 @@ index 000000000..40e28f351
 +                }
 +                TasksKeys.TASK in data -> {
 +                    val id = int(TasksKeys.TASK)
-+                    val done = int(TasksKeys.VALUE) != 0L
++                    val field = int(TasksKeys.FIELD).toInt()
++                    val value = int(TasksKeys.VALUE).toInt()
 +                    val result = attempt {
-+                        if (int(TasksKeys.FIELD) != 0L) throw TasksException(TasksError.UNKNOWN)
-+                        setDone(id, done, int(TasksKeys.TIME))
++                        when (field) {
++                            TaskField.DONE -> return@attempt setDone(id, value != 0, int(TasksKeys.TIME))
++                            TaskField.PRIORITY -> store.setPriority(id, value.coerceIn(0, HIGH_PRIORITY))
++                            TaskField.DUE -> store.setDue(id, value)
++                            TaskField.DELETED -> store.delete(id)
++                            else -> throw TasksException(TasksError.UNKNOWN)
++                        }
++                        null
 +                    }
 +                    result.getOrNull()?.let { before ->
 +                        if (int(TasksKeys.LIST) == listId) kept.getOrPut(id) { before }
@@ -861,8 +1159,8 @@ index 000000000..40e28f351
 +                        mapOf(
 +                            TasksKeys.TASK to id.toInt(),
 +                            TasksKeys.LIST to int(TasksKeys.LIST).toInt(),
-+                            TasksKeys.FIELD to int(TasksKeys.FIELD).toInt(),
-+                            TasksKeys.VALUE to if (done) 1 else 0,
++                            TasksKeys.FIELD to field,
++                            TasksKeys.VALUE to value,
 +                        ) + outcome(result) { null },
 +                    )
 +                    showTasks()
@@ -879,7 +1177,7 @@ index 000000000..40e28f351
 +        }
 +
 +        private suspend fun showLists() = show(TasksView.LISTS, 0) {
-+            store.lists().map { WatchItem(it.id.toInt(), -1, false, it.title) }
++            (SMART_LISTS + store.lists()).map { WatchItem(it.id.toInt(), -1, false, it.title) }
 +        }
 +
 +        private suspend fun showTasks() {
@@ -887,8 +1185,12 @@ index 000000000..40e28f351
 +            show(view, listId.toInt()) { if (view == TasksView.OPEN) openItems() else completedItems() }
 +        }
 +
++        /** The tasks in [kept]. A list across all others shows them without the task they belong to. */
++        private fun keptTasks(): List<TaskRow> =
++            if (SmartList.isSmart(listId)) store.withSubtasks(kept.keys) else store.families(kept.keys)
++
 +        private fun openItems(): List<WatchItem> {
-+            val changed = store.families(kept.keys).map { task ->
++            val changed = keptTasks().map { task ->
 +                // A repeating task is open again, for its next occurrence; here it stays as the one completed
 +                completedOccurrences[task.id]?.takeIf { task.completedAt == 0L }?.copy(completedAt = 1) ?: task
 +            }
@@ -896,7 +1198,7 @@ index 000000000..40e28f351
 +        }
 +
 +        private fun completedItems(): List<WatchItem> {
-+            val tasks = (store.families(kept.keys) + store.completedTasks(listId)).distinctBy { it.id }
++            val tasks = (keptTasks() + store.completedTasks(listId)).distinctBy { it.id }
 +            // A task that was reopened keeps its place
 +            return asTree(tasks.sortedByDescending { kept[it.id]?.completedAt ?: it.completedAt })
 +        }
@@ -919,6 +1221,25 @@ index 000000000..40e28f351
 +            // The watch only takes complete transfers: if one message is lost, it keeps what it had
 +            if (messages.all { send(it) }) shown[view] = messages else shown.remove(view)
 +        }
++    }
++
++    /** "Complete" on a task in the timeline, see [TasksTimeline]. */
++    override suspend fun onPinAction(pin: TimelinePin, action: BaseAction): TimelineActionResult? {
++        val id = pin.backingId?.toLongOrNull()
++        if (action.internalType != PIN_COMPLETE || id == null) return null
++        val done = attempt {
++            val task = store.task(id) ?: throw TasksException(TasksError.GONE)
++            // A repeating task that has moved on since isn't the one the user saw
++            if (task.completedAt == 0L && pinTime(task.due, ZoneId.systemDefault()) != pin.content.timestamp.instant) {
++                throw TasksException(TasksError.GONE)
++            }
++            if (task.completedAt == 0L) store.setCompleted(id, true)
++        }.isSuccess
++        return TimelineActionResult(
++            success = done,
++            icon = if (done) TimelineIcon.GenericConfirmation else TimelineIcon.ResultFailed,
++            title = if (done) "Completed" else "Not saved",
++        )
 +    }
 +
 +    /** Completes or reopens a task unless this very change was made already. Returns the task as it was before. */
@@ -952,6 +1273,9 @@ index 000000000..40e28f351
 +        val PAUSE = 300.milliseconds
 +        val SETTLE = 300.milliseconds
 +        val RETRY_CHANGES = 2000.milliseconds
++
++        /** The watch names them in its own language. */
++        val SMART_LISTS = listOf(TaskList(SmartList.TODAY, "Today"), TaskList(SmartList.HIGH_PRIORITY, "High priority"))
 +    }
 +}
 +
@@ -970,45 +1294,221 @@ index 000000000..40e28f351
 +}
 diff --git a/composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/tasks/TasksRemoteModule.kt b/composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/tasks/TasksRemoteModule.kt
 new file mode 100644
-index 000000000..10b263ca0
+index 000000000..416e59299
 --- /dev/null
 +++ b/composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/tasks/TasksRemoteModule.kt
-@@ -0,0 +1,22 @@
+@@ -0,0 +1,27 @@
 +package com.anopticlabs.gravel.tasks
 +
 +import android.content.Intent
 +import com.anopticlabs.gravel.watchapp.NativeWatchApp
++import io.rebble.libpebblecommon.connection.LibPebble
 +import org.koin.android.ext.koin.androidContext
 +import org.koin.dsl.bind
 +import org.koin.dsl.module
 +
 +val tasksRemoteModule = module {
++    single<TaskStore> { TasksOrgStore(androidContext().contentResolver) }
++    single { TimelineSetting(androidContext()) }
 +    single {
 +        val context = androidContext()
 +        // Started from the background, like the camera remote's screen: Gravel is the watch's associated companion app.
 +        TasksRemote(
-+            store = TasksOrgStore(context.contentResolver),
++            store = get(),
 +            askForPermission = {
 +                context.startActivity(
 +                    Intent(context, TasksPermissionActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
 +                )
 +            },
++            timelineWanted = get<TimelineSetting>()::set,
 +        )
 +    } bind NativeWatchApp::class
++    single { TasksTimeline(get(), get<LibPebble>(), get<TimelineSetting>().wanted) }
++}
+diff --git a/composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/tasks/TasksTimeline.kt b/composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/tasks/TasksTimeline.kt
+new file mode 100644
+index 000000000..c0bd8bda5
+--- /dev/null
++++ b/composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/tasks/TasksTimeline.kt
+@@ -0,0 +1,126 @@
++package com.anopticlabs.gravel.tasks
++
++import co.touchlab.kermit.Logger
++import io.rebble.libpebblecommon.connection.Timeline
++import io.rebble.libpebblecommon.database.entity.TimelinePin
++import io.rebble.libpebblecommon.database.entity.buildTimelinePin
++import io.rebble.libpebblecommon.packets.blobdb.TimelineIcon
++import io.rebble.libpebblecommon.packets.blobdb.TimelineItem
++import java.time.LocalDate
++import java.time.ZoneId
++import kotlin.time.Duration.Companion.hours
++import kotlin.time.Duration.Companion.minutes
++import kotlin.time.Duration.Companion.seconds
++import kotlin.time.Instant
++import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.CoroutineDispatcher
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.ExperimentalCoroutinesApi
++import kotlinx.coroutines.Job
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.flow.Flow
++import kotlinx.coroutines.flow.conflate
++import kotlinx.coroutines.flow.flatMapLatest
++import kotlinx.coroutines.flow.flow
++import kotlinx.coroutines.flow.flowOf
++import kotlinx.coroutines.flow.merge
++import kotlinx.coroutines.flow.retryWhen
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.withContext
++
++/** [BaseAction.internalType][io.rebble.libpebblecommon.database.entity.BaseAction] of the action that completes a task. */
++internal const val PIN_COMPLETE = "complete"
++
++private const val MAX_PINS = 50
++private const val PAST_DAYS = 1L // how far back Gravel keeps pins on the watch
++private const val MAX_PIN_NOTES = 200
++
++/** The watch takes the time of a pin for a whole day as if it were in UTC. */
++internal fun pinTime(due: Int, zone: ZoneId): Instant =
++    if (isAllDay(due)) Instant.fromEpochSeconds(dueDay(due) * 86_400) else Instant.fromEpochMilliseconds(dueMillis(due, zone))
++
++/** Opens the watch app on the task's list: the launch code is the id of the list. */
++internal fun pinOf(task: TaskRow, listName: String, zone: ZoneId): TimelinePin =
++    buildTimelinePin(TASKS_REMOTE_UUID, pinTime(task.due, zone)) {
++        backingId = "${task.id}"
++        val allDay = isAllDay(task.due)
++        // Only the calendar's layout says "All day", and it has no subtitle
++        layout = if (allDay) TimelineItem.Layout.CalendarPin else TimelineItem.Layout.GenericPin
++        flags { if (allDay) isAllDay() }
++        attributes {
++            tinyIcon { TimelineIcon.ScheduledEvent }
++            title { shorten(task.title.ifBlank { "-" }, 60) }
++            if (listName.isNotBlank()) {
++                if (allDay) location { shorten(listName, 60) } else subtitle { shorten(listName, 60) }
++            }
++            if (task.notes.isNotBlank()) body { shorten(task.notes, MAX_PIN_NOTES) }
++        }
++        actions {
++            action(TimelineItem.Action.Type.Generic, PIN_COMPLETE) { attributes { title { "Complete" } } }
++            action(TimelineItem.Action.Type.OpenWatchapp) {
++                attributes {
++                    title { "Open Tasks" }
++                    launchCode { task.listId.toUInt() }
++                }
++            }
++        }
++    }
++
++/**
++ * Keeps the open tasks with a due date in the watch's timeline while [wanted]. Without reminders:
++ * Tasks.org has its own, which reach the watch as notifications.
++ */
++class TasksTimeline(
++    private val store: TaskStore,
++    private val timeline: Timeline,
++    private val wanted: Flow<Boolean>,
++    private val io: CoroutineDispatcher = Dispatchers.IO,
++    private val today: () -> LocalDate = LocalDate::now,
++) {
++    @OptIn(ExperimentalCoroutinesApi::class)
++    fun start(scope: CoroutineScope): Job = scope.launch {
++        wanted.flatMapLatest { on -> if (on) merge(changes(), everyFewHours()) else flowOf(false) }
++            .conflate()
++            .collect { on ->
++                if (on) delay(SETTLE) // one change comes as several notifications
++                sync(on)
++            }
++    }
++
++    private fun changes(): Flow<Boolean> = flow {
++        store.changes.retryWhen { _, _ -> delay(RETRY); true }.collect { emit(true) }
++    }
++
++    /** Yesterday's tasks go, and if the app was installed again its pins come back. */
++    private fun everyFewHours(): Flow<Boolean> = flow {
++        while (true) {
++            emit(true)
++            delay(REFRESH)
++        }
++    }
++
++    private suspend fun sync(on: Boolean) {
++        try {
++            val pins = if (on) withContext(io) { pins() } else emptyList()
++            timeline.syncPins(TASKS_REMOTE_UUID, pins)
++        } catch (e: CancellationException) {
++            throw e
++        } catch (e: Exception) {
++            logger.w(e) { "the timeline could not be updated" }
++        }
++    }
++
++    private fun pins(): List<TimelinePin> {
++        val names = store.lists().associate { it.id to it.title }
++        val zone = ZoneId.systemDefault()
++        return store.dueFrom(today().toEpochDay() - PAST_DAYS, MAX_PINS).map { pinOf(it, names[it.listId].orEmpty(), zone) }
++    }
++
++    private companion object {
++        val logger = Logger.withTag("TasksTimeline")
++        val SETTLE = 2.seconds
++        val RETRY = 5.minutes
++        val REFRESH = 6.hours
++    }
++}
+diff --git a/composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/tasks/TimelineSetting.kt b/composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/tasks/TimelineSetting.kt
+new file mode 100644
+index 000000000..2dbaff0c9
+--- /dev/null
++++ b/composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/tasks/TimelineSetting.kt
+@@ -0,0 +1,23 @@
++package com.anopticlabs.gravel.tasks
++
++import android.content.Context
++import kotlinx.coroutines.flow.MutableStateFlow
++import kotlinx.coroutines.flow.StateFlow
++import kotlinx.coroutines.flow.asStateFlow
++
++/** Whether tasks belong in the timeline, as the watch app said last. Off until it has said anything. */
++class TimelineSetting(context: Context) {
++    private val preferences = context.getSharedPreferences("watch_tasks", Context.MODE_PRIVATE)
++    private val state = MutableStateFlow(preferences.getBoolean(KEY, false))
++    val wanted: StateFlow<Boolean> = state.asStateFlow()
++
++    fun set(on: Boolean) {
++        if (on == state.value) return
++        state.value = on
++        preferences.edit().putBoolean(KEY, on).apply()
++    }
++
++    private companion object {
++        const val KEY = "timeline"
++    }
 +}
 diff --git a/composeApp/src/androidMain/kotlin/coredevices/coreapp/MainApplication.kt b/composeApp/src/androidMain/kotlin/coredevices/coreapp/MainApplication.kt
-index 54726df89..3d954fa79 100644
+index 54726df89..98183959a 100644
 --- a/composeApp/src/androidMain/kotlin/coredevices/coreapp/MainApplication.kt
 +++ b/composeApp/src/androidMain/kotlin/coredevices/coreapp/MainApplication.kt
-@@ -42,6 +42,7 @@ import com.anopticlabs.gravel.camera.cameraRemoteModule
+@@ -42,6 +42,8 @@ import com.anopticlabs.gravel.camera.cameraRemoteModule
  import com.anopticlabs.gravel.app.ringClientModule
  import com.anopticlabs.gravel.app.textModelsModule
  import com.anopticlabs.gravel.network.AndroidUnmeteredWifi
++import com.anopticlabs.gravel.tasks.TasksTimeline
 +import com.anopticlabs.gravel.tasks.tasksRemoteModule
  import com.anopticlabs.gravel.transcription.adoptUnboundServerToken
  import com.anopticlabs.gravel.transcription.settleServerOnMobileData
  import com.anopticlabs.gravel.notebook.AppVisibility
-@@ -127,6 +128,7 @@ class MainApplication : Application(), SingletonImageLoader.Factory, Configurati
+@@ -66,6 +68,8 @@ import com.anopticlabs.gravel.llm.LlmEngineClient
+ import coredevices.whisper.WhisperEngineClient
+ import coredevices.whisper.runningInIsolatedProcess
+ import io.rebble.libpebblecommon.connection.AppContext
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.flow.distinctUntilChanged
+ import kotlinx.coroutines.flow.map
+ import org.koin.android.ext.android.get
+@@ -127,6 +131,7 @@ class MainApplication : Application(), SingletonImageLoader.Factory, Configurati
                  notebookTabModule,
                  notebookWatchAppModule,
                  cameraRemoteModule,
@@ -1016,6 +1516,15 @@ index 54726df89..3d954fa79 100644
                  ringClientModule,
                  textModelsModule,
              )
+@@ -173,6 +178,8 @@ class MainApplication : Application(), SingletonImageLoader.Factory, Configurati
+         setupExceptionHandler()
+         experimentalDevices.appInit()
+         pebbleAppDelegate.init()
++        // Gravel: the tasks watch app's timeline pins.
++        get<TasksTimeline>().start(CoroutineScope(Dispatchers.Default))
+         configureStrictMode()
+         scheduleBackgroundJob(AppContext(this), coreConfigHolder.config.value)
+         commonAppDelegate.init()
 -- 
 2.55.0
 
