@@ -1,0 +1,538 @@
+From c0c7d10aa4e685e1617ace57c1b66edbcef273b6 Mon Sep 17 00:00:00 2001
+From: consnop <consnop@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 12:43:20 +0100
+Subject: [PATCH 14/14] Move and delete calendar events from the watch's
+ timeline
+
+A calendar pin only had actions for invitations, so the watch showed an empty
+menu for everything else. Events in a calendar we may change now get Move
+(unless they are someone else's) and Delete. Both change the phone's calendar,
+and of a repeating event only the occurrence the pin is for. Delete has to be
+chosen twice.
+
+Move is a Postpone action marked with DisplayTime: firmware that knows the mark
+lets the user pick any time or day, other firmware offers to postpone.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../calendar/AndroidCalendarActionHandler.kt  | 115 +++++++++++++++++-
+ .../calendar/AndroidSystemCalendar.kt         |  10 +-
+ .../libpebblecommon/calendar/CalendarEvent.kt |  30 ++++-
+ .../libpebblecommon/calendar/CalendarMove.kt  |  20 +++
+ .../calendar/PlatformCalendarActionHandler.kt |   8 +-
+ .../libpebblecommon/calendar/SecondPress.kt   |  21 ++++
+ .../timeline/TimelineActionManager.kt         |  12 +-
+ .../packets/blobdb/Timeline.kt                |   3 +-
+ .../calendar/CalendarChangeTest.kt            | 104 ++++++++++++++++
+ .../calendar/IosCalendarActionHandler.kt      |   7 +-
+ 10 files changed, 319 insertions(+), 11 deletions(-)
+ create mode 100644 libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/CalendarMove.kt
+ create mode 100644 libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/SecondPress.kt
+ create mode 100644 libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/calendar/CalendarChangeTest.kt
+
+diff --git a/libpebble3/src/androidMain/kotlin/io/rebble/libpebblecommon/calendar/AndroidCalendarActionHandler.kt b/libpebble3/src/androidMain/kotlin/io/rebble/libpebblecommon/calendar/AndroidCalendarActionHandler.kt
+index be44b7227..66828dc92 100644
+--- a/libpebble3/src/androidMain/kotlin/io/rebble/libpebblecommon/calendar/AndroidCalendarActionHandler.kt
++++ b/libpebble3/src/androidMain/kotlin/io/rebble/libpebblecommon/calendar/AndroidCalendarActionHandler.kt
+@@ -8,14 +8,21 @@ import co.touchlab.kermit.Logger
+ import io.rebble.libpebblecommon.database.entity.BaseAction
+ import io.rebble.libpebblecommon.database.entity.TimelinePin
+ import io.rebble.libpebblecommon.packets.blobdb.TimelineIcon
++import io.rebble.libpebblecommon.packets.blobdb.TimelineItem
+ import io.rebble.libpebblecommon.services.blobdb.TimelineActionResult
++import kotlinx.datetime.TimeZone
+ 
+ class AndroidCalendarActionHandler(
+     private val contentResolver: ContentResolver,
+ ) : PlatformCalendarActionHandler {
+     private val logger = Logger.withTag("AndroidCalendarActionHandler")
++    private val deletePress = SecondPress()
+ 
+-    override suspend fun invoke(pin: TimelinePin, action: BaseAction): TimelineActionResult {
++    override suspend fun invoke(
++        pin: TimelinePin,
++        action: BaseAction,
++        attributes: List<TimelineItem.Attribute>,
++    ): TimelineActionResult {
+         val internalType = action.internalType
+             ?: return failed("No internal type on calendar action ${action.actionID}")
+         val backing = pin.backingId?.let { parseBackingId(it) }
+@@ -26,6 +33,22 @@ class AndroidCalendarActionHandler(
+             CalendarPinInternalType.MAYBE -> rsvp(backing.eventId, backing.calendarId, CalendarContract.Attendees.ATTENDEE_STATUS_TENTATIVE, "Maybe")
+             CalendarPinInternalType.DECLINE -> rsvp(backing.eventId, backing.calendarId, CalendarContract.Attendees.ATTENDEE_STATUS_DECLINED, "Declined")
+             CalendarPinInternalType.CANCEL -> cancel(backing.eventId, backing.startMillis)
++            CalendarPinInternalType.MOVE -> {
++                val newStart = attributes.pickedStart() ?: return failed("No new time in $attributes")
++                val allDay = TimelineItem.Flag.IS_ALL_DAY in pin.content.flags
++                val newStartMillis = newStart.asEventStart(allDay, TimeZone.currentSystemDefault())
++                    .toEpochMilliseconds()
++                if (newStartMillis == backing.startMillis) {
++                    TimelineActionResult(success = false, icon = TimelineIcon.GenericWarning, title = "Same time as before")
++                } else {
++                    move(backing.eventId, backing.startMillis, newStartMillis)
++                }
++            }
++            CalendarPinInternalType.DELETE -> if (deletePress.isSecond(pin.itemId)) {
++                delete(backing.eventId, backing.startMillis)
++            } else {
++                TimelineActionResult(success = false, icon = TimelineIcon.GenericWarning, title = "Choose Delete again to confirm")
++            }
+             else -> failed("Unknown calendar internal type: $internalType")
+         }
+     }
+@@ -53,6 +76,81 @@ class AndroidCalendarActionHandler(
+         }
+     }
+ 
++    /** Deletes the event, or of a recurring one only the occurrence the pin is for. */
++    private fun delete(eventId: Long, startMillis: Long): TimelineActionResult {
++        val uri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, eventId)
++        val deleted = try {
++            when {
++                // A changed occurrence: without its row the original one would come back
++                isOccurrence(eventId) -> contentResolver.update(uri, canceled(), null, null) > 0
++                isRecurring(eventId) -> cancelOccurrence(eventId, startMillis)
++                else -> contentResolver.delete(uri, null, null) > 0
++            }
++        } catch (e: SecurityException) {
++            logger.w(e) { "Delete denied: missing WRITE_CALENDAR?" }
++            return failed("Permission denied")
++        }
++        return if (deleted) {
++            TimelineActionResult(success = true, icon = TimelineIcon.ResultDeleted, title = "Deleted")
++        } else {
++            failed("Failed to delete event $eventId")
++        }
++    }
++
++    /** Moves the event, or of a recurring one only the occurrence the pin is for. It stays as long. */
++    private fun move(eventId: Long, startMillis: Long, newStartMillis: Long): TimelineActionResult {
++        val moved = try {
++            if (!isOccurrence(eventId) && isRecurring(eventId)) {
++                val uri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_EXCEPTION_URI, eventId)
++                // The provider works out the end: it doesn't take one here
++                val values = ContentValues().apply {
++                    put(CalendarContract.Events.ORIGINAL_INSTANCE_TIME, startMillis)
++                    put(CalendarContract.Events.DTSTART, newStartMillis)
++                }
++                contentResolver.insert(uri, values) != null
++            } else {
++                moveSingle(eventId, newStartMillis - startMillis)
++            }
++        } catch (e: SecurityException) {
++            logger.w(e) { "Move denied: missing WRITE_CALENDAR?" }
++            return failed("Permission denied")
++        }
++        return if (moved) {
++            TimelineActionResult(success = true, icon = TimelineIcon.GenericConfirmation, title = "Moved")
++        } else {
++            failed("Failed to move event $eventId")
++        }
++    }
++
++    private fun moveSingle(eventId: Long, byMillis: Long): Boolean {
++        val uri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, eventId)
++        val values = ContentValues()
++        contentResolver.query(
++            uri,
++            arrayOf(CalendarContract.Events.DTSTART, CalendarContract.Events.DTEND),
++            null, null, null,
++        )?.use { c ->
++            if (c.moveToFirst()) {
++                values.put(CalendarContract.Events.DTSTART, c.getLong(0) + byMillis)
++                // Without an end it has a duration, which stays
++                if (!c.isNull(1)) values.put(CalendarContract.Events.DTEND, c.getLong(1) + byMillis)
++            }
++        }
++        return values.size() > 0 && contentResolver.update(uri, values, null, null) > 0
++    }
++
++    private fun canceled() = ContentValues().apply {
++        put(CalendarContract.Events.STATUS, CalendarContract.Events.STATUS_CANCELED)
++    }
++
++    private fun cancelOccurrence(eventId: Long, startMillis: Long): Boolean {
++        val uri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_EXCEPTION_URI, eventId)
++        val values = canceled().apply {
++            put(CalendarContract.Events.ORIGINAL_INSTANCE_TIME, startMillis)
++        }
++        return contentResolver.insert(uri, values) != null
++    }
++
+     private fun cancel(eventId: Long, startMillis: Long): TimelineActionResult {
+         val recurring = isRecurring(eventId)
+         val rows = try {
+@@ -109,6 +207,21 @@ class AndroidCalendarActionHandler(
+         return false
+     }
+ 
++    /** Whether this is a single occurrence of a recurring event, changed and so with a row of its own. */
++    private fun isOccurrence(eventId: Long): Boolean {
++        val uri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, eventId)
++        contentResolver.query(
++            uri,
++            arrayOf(CalendarContract.Events.ORIGINAL_ID, CalendarContract.Events.ORIGINAL_SYNC_ID),
++            null, null, null,
++        )?.use { c ->
++            if (c.moveToFirst()) {
++                return !c.getString(0).isNullOrEmpty() || !c.getString(1).isNullOrEmpty()
++            }
++        }
++        return false
++    }
++
+     private fun failed(reason: String): TimelineActionResult {
+         logger.w { reason }
+         return TimelineActionResult(success = false, icon = TimelineIcon.ResultFailed, title = "Failed")
+diff --git a/libpebble3/src/androidMain/kotlin/io/rebble/libpebblecommon/calendar/AndroidSystemCalendar.kt b/libpebble3/src/androidMain/kotlin/io/rebble/libpebblecommon/calendar/AndroidSystemCalendar.kt
+index 49e7dc55a..b93a3f6c8 100644
+--- a/libpebble3/src/androidMain/kotlin/io/rebble/libpebblecommon/calendar/AndroidSystemCalendar.kt
++++ b/libpebble3/src/androidMain/kotlin/io/rebble/libpebblecommon/calendar/AndroidSystemCalendar.kt
+@@ -49,7 +49,8 @@ private val instanceProjection = arrayOf(
+     CalendarContract.Instances.AVAILABILITY,
+     CalendarContract.Instances.STATUS,
+     CalendarContract.Instances.RRULE,
+-    CalendarContract.Instances.RDATE
++    CalendarContract.Instances.RDATE,
++    CalendarContract.Instances.CALENDAR_ACCESS_LEVEL,
+ )
+ 
+ private val eventUri: Uri = CalendarContract.Events.CONTENT_URI
+@@ -156,6 +157,10 @@ private fun resolveCalendarInstance(
+         cursor.getNullableColumnIndex(CalendarContract.Instances.ORIGINAL_SYNC_ID)
+             ?.let { cursor.getString(it) }
+ 
++    val accessLevel =
++        cursor.getNullableColumnIndex(CalendarContract.Instances.CALENDAR_ACCESS_LEVEL)
++            ?.let { cursor.getInt(it) } ?: CalendarContract.Calendars.CAL_ACCESS_NONE
++
+     // TODO add real recurrence parsing
+     // https://android.googlesource.com/platform/packages/providers/CalendarProvider/+/8d2ed3bf1ef3525c3a6eb17b57f07b0af35ef4d0/src/com/android/providers/calendar/CalendarProvider2.java#1478
+     val recurs =
+@@ -184,7 +189,8 @@ private fun resolveCalendarInstance(
+             CalendarContract.Instances.STATUS_TENTATIVE -> CalendarEvent.Status.Tentative
+             else -> CalendarEvent.Status.None
+         },
+-        baseEventId = eventId.toString()
++        baseEventId = eventId.toString(),
++        canModify = accessLevel >= CalendarContract.Calendars.CAL_ACCESS_CONTRIBUTOR,
+     )
+ }
+ 
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/CalendarEvent.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/CalendarEvent.kt
+index 6656e0b6c..e70995838 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/CalendarEvent.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/CalendarEvent.kt
+@@ -34,6 +34,8 @@ data class CalendarEvent(
+     val availability: Availability,
+     val status: Status,
+     val baseEventId: String,
++    /** Whether the event is in a calendar we may change, on a platform where we can do so. */
++    val canModify: Boolean = false,
+ ) {
+     enum class Availability {
+         Free,
+@@ -110,6 +112,8 @@ object CalendarPinInternalType {
+     const val MAYBE = "calendar_maybe"
+     const val DECLINE = "calendar_decline"
+     const val CANCEL = "calendar_cancel"
++    const val MOVE = "calendar_move"
++    const val DELETE = "calendar_delete"
+ }
+ 
+ /** Default English titles shown on the watch. Safe to localize without affecting dispatch. */
+@@ -119,6 +123,8 @@ private object DefaultTitles {
+     const val MAYBE = "Maybe"
+     const val DECLINE = "Decline"
+     const val CANCEL = "Cancel"
++    const val MOVE = "Move"
++    const val DELETE = "Delete"
+ }
+ 
+ fun CalendarEvent.toTimelinePin(
+@@ -226,10 +232,26 @@ fun CalendarEvent.toTimelinePin(
+                 }
+             }
+         }
+-        // No Remove action: a calendar pin marked deleted locally is re-created by the
+-        // next PhoneCalendarSyncer pass because the event still exists on the phone. Until
+-        // we have a dismissal-record that survives across syncs, a Remove button here
+-        // would be a no-op from the user's perspective.
++        // Move and Delete change the event in the phone's calendar. No Remove action, which would
++        // delete only the pin: the next PhoneCalendarSyncer pass re-creates that while the event
++        // exists.
++        if (supportsRsvpActions && canModify) {
++            // When someone else's event takes place isn't ours to change
++            val self = attendees.find { it.isCurrentUser }
++            if (attendees.isEmpty() || self?.isOrganizer == true) {
++                // Firmware that knows DisplayTime lets the user pick any day, and a time if it is 1.
++                // Other firmware offers to postpone the event.
++                action(TimelineItem.Action.Type.Postpone, CalendarPinInternalType.MOVE) {
++                    attributes {
++                        title { DefaultTitles.MOVE }
++                        uByte(TimelineAttribute.DisplayTime) { if (allDay) 0u else 1u }
++                    }
++                }
++            }
++            action(TimelineItem.Action.Type.Generic, CalendarPinInternalType.DELETE) {
++                attributes { title { DefaultTitles.DELETE } }
++            }
++        }
+     }
+ }
+ 
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/CalendarMove.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/CalendarMove.kt
+new file mode 100644
+index 000000000..b4051dd59
+--- /dev/null
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/CalendarMove.kt
+@@ -0,0 +1,20 @@
++package io.rebble.libpebblecommon.calendar
++
++import io.rebble.libpebblecommon.packets.blobdb.TimelineAttribute
++import io.rebble.libpebblecommon.packets.blobdb.TimelineItem
++import kotlinx.datetime.TimeZone
++import kotlinx.datetime.atStartOfDayIn
++import kotlinx.datetime.toLocalDateTime
++import kotlin.time.Instant
++
++/** The new start the user picked on the watch: the Timestamp attribute, in little-endian seconds. */
++internal fun List<TimelineItem.Attribute>.pickedStart(): Instant? {
++    val content = firstOrNull { it.attributeId.get() == TimelineAttribute.Timestamp.id }?.content?.get()
++    if (content == null || content.size != 4) return null
++    val seconds = content.foldIndexed(0L) { i, sum, byte -> sum or (byte.toLong() shl (8 * i)) }
++    return Instant.fromEpochSeconds(seconds)
++}
++
++/** The start to store for it: all-day events start at midnight UTC of their (local) date. */
++internal fun Instant.asEventStart(allDay: Boolean, timeZone: TimeZone): Instant =
++    if (allDay) toLocalDateTime(timeZone).date.atStartOfDayIn(TimeZone.UTC) else this
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/PlatformCalendarActionHandler.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/PlatformCalendarActionHandler.kt
+index 81954ef3e..917beab63 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/PlatformCalendarActionHandler.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/PlatformCalendarActionHandler.kt
+@@ -2,8 +2,14 @@ package io.rebble.libpebblecommon.calendar
+ 
+ import io.rebble.libpebblecommon.database.entity.BaseAction
+ import io.rebble.libpebblecommon.database.entity.TimelinePin
++import io.rebble.libpebblecommon.packets.blobdb.TimelineItem
+ import io.rebble.libpebblecommon.services.blobdb.TimelineActionResult
+ 
+ interface PlatformCalendarActionHandler {
+-    suspend operator fun invoke(pin: TimelinePin, action: BaseAction): TimelineActionResult
++    /** @param attributes what the watch sent along, such as the new time of a moved event */
++    suspend operator fun invoke(
++        pin: TimelinePin,
++        action: BaseAction,
++        attributes: List<TimelineItem.Attribute>,
++    ): TimelineActionResult
+ }
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/SecondPress.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/SecondPress.kt
+new file mode 100644
+index 000000000..5d1a114e0
+--- /dev/null
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/SecondPress.kt
+@@ -0,0 +1,21 @@
++package io.rebble.libpebblecommon.calendar
++
++import kotlin.time.Duration.Companion.seconds
++import kotlin.time.TimeMark
++import kotlin.time.TimeSource
++import kotlin.uuid.Uuid
++
++/** Tells the press that confirms an action on a pin from the first one, which only asks for it. */
++internal class SecondPress(private val timeSource: TimeSource = TimeSource.Monotonic) {
++    private var first: Pair<Uuid, TimeMark>? = null
++
++    fun isSecond(itemId: Uuid): Boolean {
++        val confirmed = first?.let { (id, until) -> id == itemId && until.hasNotPassedNow() } ?: false
++        first = if (confirmed) null else itemId to (timeSource.markNow() + TIMEOUT)
++        return confirmed
++    }
++
++    private companion object {
++        val TIMEOUT = 30.seconds
++    }
++}
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/timeline/TimelineActionManager.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/timeline/TimelineActionManager.kt
+index 60dda32eb..966859204 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/timeline/TimelineActionManager.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/timeline/TimelineActionManager.kt
+@@ -3,6 +3,7 @@ package io.rebble.libpebblecommon.connection.endpointmanager.timeline
+ import co.touchlab.kermit.Logger
+ import com.anopticlabs.gravel.watchapp.InjectedWatchAppCaptures
+ import io.rebble.libpebblecommon.SystemAppIDs.CALENDAR_APP_UUID
++import io.rebble.libpebblecommon.calendar.CalendarPinInternalType
+ import io.rebble.libpebblecommon.calendar.PlatformCalendarActionHandler
+ import io.rebble.libpebblecommon.database.dao.TimelineNotificationRealDao
+ import io.rebble.libpebblecommon.database.dao.TimelinePinRealDao
+@@ -70,7 +71,16 @@ class TimelineActionManager(
+                     title = "Removed",
+                 )
+             }
+-            pin.content.parentId == CALENDAR_APP_UUID -> calendarActionHandler(pin, action)
++            pin.content.parentId == CALENDAR_APP_UUID -> calendarActionHandler(
++                pin, action, invocation.attributes,
++            ).also {
++                val isGone = action.internalType == CalendarPinInternalType.DELETE ||
++                    action.internalType == CalendarPinInternalType.MOVE
++                if (it.success && isGone) {
++                    // Right away, not only with the next sync, which adds a moved event's new pin
++                    pinDao.markForDeletionWithReminders(invocation.itemId, reminderDao)
++                }
++            }
+             // Gravel: a pin of a watch app the embedder runs itself
+             else -> watchAppCaptures.onPinAction(pin, action) ?: failedResult()
+         }
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/packets/blobdb/Timeline.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/packets/blobdb/Timeline.kt
+index c51309a77..e5be1a034 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/packets/blobdb/Timeline.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/packets/blobdb/Timeline.kt
+@@ -123,7 +123,8 @@ class TimelineItem(
+             OpenWatchapp(0x07u),
+             Empty(0x08u),
+             Remove(0x09u),
+-            OpenPin(0x0au);
++            OpenPin(0x0au),
++            Postpone(0x11u);
+ 
+             companion object {
+                 fun fromValue(value: UByte): Type {
+diff --git a/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/calendar/CalendarChangeTest.kt b/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/calendar/CalendarChangeTest.kt
+new file mode 100644
+index 000000000..56df03b11
+--- /dev/null
++++ b/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/calendar/CalendarChangeTest.kt
+@@ -0,0 +1,104 @@
++package io.rebble.libpebblecommon.calendar
++
++import io.rebble.libpebblecommon.database.entity.CalendarEntity
++import io.rebble.libpebblecommon.packets.blobdb.TimelineAttribute
++import io.rebble.libpebblecommon.packets.blobdb.TimelineItem
++import kotlinx.datetime.TimeZone
++import kotlin.test.Test
++import kotlin.test.assertEquals
++import kotlin.test.assertFalse
++import kotlin.test.assertNull
++import kotlin.test.assertTrue
++import kotlin.time.Duration.Companion.hours
++import kotlin.time.Duration.Companion.seconds
++import kotlin.time.Instant
++import kotlin.time.TestTimeSource
++import kotlin.uuid.Uuid
++
++class CalendarChangeTest {
++    private val time = TestTimeSource()
++    private val press = SecondPress(time)
++    private val pin = Uuid.random()
++
++    @Test
++    fun secondPressConfirmsOnce() {
++        assertFalse(press.isSecond(pin))
++        time += 10.seconds
++        assertTrue(press.isSecond(pin))
++        assertFalse(press.isSecond(pin))
++    }
++
++    @Test
++    fun latePressAsksAgain() {
++        assertFalse(press.isSecond(pin))
++        time += 31.seconds
++        assertFalse(press.isSecond(pin))
++        assertTrue(press.isSecond(pin))
++    }
++
++    @Test
++    fun anotherPinAsksAgain() {
++        assertFalse(press.isSecond(pin))
++        assertFalse(press.isSecond(Uuid.random()))
++        assertFalse(press.isSecond(pin))
++    }
++
++    private fun actions(canModify: Boolean, supportsActions: Boolean = true, attendees: List<EventAttendee> = emptyList()): List<String?> {
++        val start = Instant.parse("2027-01-04T10:00:00Z")
++        val event = CalendarEvent(
++            id = "1", calendarId = "2", title = "Dentist", description = "", location = null,
++            startTime = start, endTime = start + 1.hours, allDay = false, attendees = attendees,
++            recurs = false, reminders = emptyList(), availability = CalendarEvent.Availability.Busy,
++            status = CalendarEvent.Status.Confirmed, baseEventId = "3", canModify = canModify,
++        )
++        val calendar = CalendarEntity(
++            platformId = "2", name = "Home", ownerName = "me", ownerId = "me", color = 0,
++            enabled = true, syncEvents = true, visible = true,
++        )
++        return event.toTimelinePin(calendar, supportsActions).content.actions.map { it.internalType }
++    }
++
++    @Test
++    fun onlyEventsInWritableCalendarsCanBeChanged() {
++        assertEquals(
++            listOf<String?>(CalendarPinInternalType.MOVE, CalendarPinInternalType.DELETE),
++            actions(canModify = true),
++        )
++        assertEquals(emptyList(), actions(canModify = false))
++        assertEquals(emptyList(), actions(canModify = true, supportsActions = false))
++    }
++
++    @Test
++    fun othersEventsCannotBeMoved() {
++        fun me(isOrganizer: Boolean) = listOf(
++            EventAttendee(
++                name = "Me", email = "me", role = null, isOrganizer = isOrganizer,
++                isCurrentUser = true, attendanceStatus = EventAttendee.AttendanceStatus.Accepted,
++            ),
++        )
++        val mine = actions(canModify = true, attendees = me(isOrganizer = true))
++        val theirs = actions(canModify = true, attendees = me(isOrganizer = false))
++        assertTrue(CalendarPinInternalType.MOVE in mine)
++        assertFalse(CalendarPinInternalType.MOVE in theirs)
++        assertTrue(CalendarPinInternalType.DELETE in theirs)
++    }
++
++    @Test
++    fun readsThePickedStart() {
++        val picked = Instant.parse("2027-01-05T13:30:00Z")
++        val seconds = picked.epochSeconds
++        val content = UByteArray(4) { (seconds shr (8 * it)).toUByte() }
++        val attribute = TimelineItem.Attribute(TimelineAttribute.Timestamp.id, content)
++        assertEquals(picked, listOf(attribute).pickedStart())
++        assertNull(emptyList<TimelineItem.Attribute>().pickedStart())
++    }
++
++    @Test
++    fun allDayEventsStartAtMidnightUtcOfTheLocalDate() {
++        val berlin = TimeZone.of("Europe/Berlin")
++        // Midnight of the 5th in Berlin, still the 4th in UTC
++        val picked = Instant.parse("2027-01-04T23:00:00Z")
++        assertEquals(Instant.parse("2027-01-05T00:00:00Z"), picked.asEventStart(true, berlin))
++        assertEquals(picked, picked.asEventStart(false, berlin))
++    }
++}
+diff --git a/libpebble3/src/iosMain/kotlin/io/rebble/libpebblecommon/calendar/IosCalendarActionHandler.kt b/libpebble3/src/iosMain/kotlin/io/rebble/libpebblecommon/calendar/IosCalendarActionHandler.kt
+index ba742947a..b51d6c6a6 100644
+--- a/libpebble3/src/iosMain/kotlin/io/rebble/libpebblecommon/calendar/IosCalendarActionHandler.kt
++++ b/libpebble3/src/iosMain/kotlin/io/rebble/libpebblecommon/calendar/IosCalendarActionHandler.kt
+@@ -4,6 +4,7 @@ import co.touchlab.kermit.Logger
+ import io.rebble.libpebblecommon.database.entity.BaseAction
+ import io.rebble.libpebblecommon.database.entity.TimelinePin
+ import io.rebble.libpebblecommon.packets.blobdb.TimelineIcon
++import io.rebble.libpebblecommon.packets.blobdb.TimelineItem
+ import io.rebble.libpebblecommon.services.blobdb.TimelineActionResult
+ 
+ /**
+@@ -14,7 +15,11 @@ import io.rebble.libpebblecommon.services.blobdb.TimelineActionResult
+ class IosCalendarActionHandler : PlatformCalendarActionHandler {
+     private val logger = Logger.withTag("IosCalendarActionHandler")
+ 
+-    override suspend fun invoke(pin: TimelinePin, action: BaseAction): TimelineActionResult {
++    override suspend fun invoke(
++        pin: TimelinePin,
++        action: BaseAction,
++        attributes: List<TimelineItem.Attribute>,
++    ): TimelineActionResult {
+         logger.w { "Unsupported action: $action" }
+         return TimelineActionResult(
+             success = false,
+-- 
+2.98.0
+

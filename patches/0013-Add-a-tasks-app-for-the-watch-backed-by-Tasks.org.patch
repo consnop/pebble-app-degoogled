@@ -1,7 +1,7 @@
 From e1ec35452da7983cd02fe02418017686030def2d Mon Sep 17 00:00:00 2001
 From: consnop <consnop@users.noreply.github.com>
 Date: Sat, 2 Jan 2027 10:31:57 +0100
-Subject: [PATCH 13/13] Add a tasks app for the watch, backed by Tasks.org
+Subject: [PATCH 13/14] Add a tasks app for the watch, backed by Tasks.org
 
 Lists, today and high priority across all lists, due dates, priorities, notes, deleting, and due tasks in the timeline.
 
@@ -1526,5 +1526,5 @@ index 54726df89..98183959a 100644
          scheduleBackgroundJob(AppContext(this), coreConfigHolder.config.value)
          commonAppDelegate.init()
 -- 
-2.55.0
+2.98.0
 

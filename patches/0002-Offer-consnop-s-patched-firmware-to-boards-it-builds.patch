@@ -1,7 +1,8 @@
-From 65a75db83f22f5e9fb6a2b817fcb7be078f379fa Mon Sep 17 00:00:00 2001
+From e819b92bb98a4e9c61e2da6ab332c1e7058f4f06 Mon Sep 17 00:00:00 2001
 From: consnop <consnop@users.noreply.github.com>
 Date: Sun, 8 Nov 2026 22:22:15 +0100
-Subject: [PATCH 2/9] Offer consnop's patched firmware to boards it builds for
+Subject: [PATCH 02/14] Offer consnop's patched firmware to boards it builds
+ for
 
 consnop/PebbleOS's pipeline branch builds Core's releases with extra
 patches and releases them as <upstream tag>-consnop-<patch id>. Watches on
@@ -24,7 +25,7 @@ Claude-Session: https://claude.ai/code/session_01J4cyE5MpWNo2QG1iuNRXKQ
  create mode 100644 pebble/src/commonTest/kotlin/coredevices/pebble/firmware/GithubReleasesPatchedTest.kt
 
 diff --git a/pebble/src/commonMain/kotlin/coredevices/pebble/firmware/FirmwareUpdateCheck.kt b/pebble/src/commonMain/kotlin/coredevices/pebble/firmware/FirmwareUpdateCheck.kt
-index 4401f39b..a4d98517 100644
+index 4401f39b2..a4d98517a 100644
 --- a/pebble/src/commonMain/kotlin/coredevices/pebble/firmware/FirmwareUpdateCheck.kt
 +++ b/pebble/src/commonMain/kotlin/coredevices/pebble/firmware/FirmwareUpdateCheck.kt
 @@ -105,7 +105,12 @@ class FirmwareUpdateCheck(
@@ -42,7 +43,7 @@ index 4401f39b..a4d98517 100644
          }
      }
 diff --git a/pebble/src/commonMain/kotlin/coredevices/pebble/firmware/GithubReleases.kt b/pebble/src/commonMain/kotlin/coredevices/pebble/firmware/GithubReleases.kt
-index 8f053791..9f839916 100644
+index 8f053791b..9f839916b 100644
 --- a/pebble/src/commonMain/kotlin/coredevices/pebble/firmware/GithubReleases.kt
 +++ b/pebble/src/commonMain/kotlin/coredevices/pebble/firmware/GithubReleases.kt
 @@ -143,6 +143,38 @@ class GithubReleases(
@@ -97,7 +98,7 @@ index 8f053791..9f839916 100644
          private const val MAX_CHOICES = 5
 diff --git a/pebble/src/commonTest/kotlin/coredevices/pebble/firmware/GithubReleasesPatchedTest.kt b/pebble/src/commonTest/kotlin/coredevices/pebble/firmware/GithubReleasesPatchedTest.kt
 new file mode 100644
-index 00000000..98d8b26c
+index 000000000..98d8b26ca
 --- /dev/null
 +++ b/pebble/src/commonTest/kotlin/coredevices/pebble/firmware/GithubReleasesPatchedTest.kt
 @@ -0,0 +1,115 @@
@@ -217,5 +218,5 @@ index 00000000..98d8b26c
 +    }
 +}
 -- 
-2.55.0
+2.98.0
 

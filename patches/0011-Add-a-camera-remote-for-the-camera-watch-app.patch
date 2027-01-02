@@ -1,7 +1,7 @@
 From 8ca8f13cb90f5c81255ba58eae942cc7d04f1415 Mon Sep 17 00:00:00 2001
 From: consnop <consnop@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 16:38:48 +0100
-Subject: [PATCH 11/11] Add a camera remote for the camera watch app
+Subject: [PATCH 11/14] Add a camera remote for the camera watch app
 
 While the camera remote watch app (UUID c89a4732-...-28ca50616f24) runs,
 Gravel opens a camera screen on the phone, over the lock screen like a
@@ -1262,5 +1262,5 @@ index 2fa12e744..eadf8b2cc 100644
  compose-material3 = { module = "org.jetbrains.compose.material3:material3", version = "1.10.0-alpha05" }
  backhandler = { module = "org.jetbrains.compose.ui:ui-backhandler", version.ref = "compose-multiplatform" }
 -- 
-2.55.0
+2.98.0
 

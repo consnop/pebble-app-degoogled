@@ -1,7 +1,7 @@
-From 23594953c0a87149461f823e423c71225f807aa2 Mon Sep 17 00:00:00 2001
+From 2cc40a389e3aa73c1374cb21caa2b9a710b47f07 Mon Sep 17 00:00:00 2001
 From: consnop <consnop@users.noreply.github.com>
 Date: Sun, 8 Nov 2026 16:19:33 +0100
-Subject: [PATCH 1/9] Offer the four new two-button Quick Launch combos
+Subject: [PATCH 01/14] Offer the four new two-button Quick Launch combos
 
 consnop/PebbleOS adds Back+Select, Back+Down, Up+Select and Select+Down
 to the two combos the firmware already had, stored under qlComboBackSelect,
@@ -19,7 +19,7 @@ Claude-Session: https://claude.ai/code/session_01J4cyE5MpWNo2QG1iuNRXKQ
  2 files changed, 9 insertions(+)
 
 diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/database/entity/WatchPrefEntity.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/database/entity/WatchPrefEntity.kt
-index fe53088c..3ae6af92 100644
+index fe53088c9..3ae6af92b 100644
 --- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/database/entity/WatchPrefEntity.kt
 +++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/database/entity/WatchPrefEntity.kt
 @@ -293,6 +293,11 @@ enum class QuicklaunchWatchPref(
@@ -35,7 +35,7 @@ index fe53088c..3ae6af92 100644
          "qlSingleClickUp",
          "Quick Launch: Tap Up",
 diff --git a/pebble/src/commonMain/kotlin/coredevices/pebble/ui/WatchPrefsScreen.kt b/pebble/src/commonMain/kotlin/coredevices/pebble/ui/WatchPrefsScreen.kt
-index 0682734a..a86b1b81 100644
+index 0682734ad..a86b1b81e 100644
 --- a/pebble/src/commonMain/kotlin/coredevices/pebble/ui/WatchPrefsScreen.kt
 +++ b/pebble/src/commonMain/kotlin/coredevices/pebble/ui/WatchPrefsScreen.kt
 @@ -191,6 +191,10 @@ fun WatchPref<*>.section(): Section = when (this) {
@@ -50,5 +50,5 @@ index 0682734a..a86b1b81 100644
      QuicklaunchWatchPref.QlBack -> Section.QuickLaunch
      QuicklaunchWatchPref.QlSingleClickUp -> Section.QuickLaunch
 -- 
-2.55.0
+2.98.0
 

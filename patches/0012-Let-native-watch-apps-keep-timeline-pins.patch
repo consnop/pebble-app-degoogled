@@ -1,7 +1,7 @@
 From 04857b235e76e8192505e0c5875e024fd215a07c Mon Sep 17 00:00:00 2001
 From: consnop <consnop@users.noreply.github.com>
 Date: Sat, 2 Jan 2027 10:30:43 +0100
-Subject: [PATCH 12/13] Let native watch apps keep timeline pins
+Subject: [PATCH 12/14] Let native watch apps keep timeline pins
 
 syncPins() makes a list of pins the only ones of a watch app, and a native watch app answers the actions of its own pins.
 
@@ -207,5 +207,5 @@ index 000000000..cc3f484a6
 +    }
 +}
 -- 
-2.55.0
+2.98.0
 

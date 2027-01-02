@@ -1,7 +1,7 @@
-From 3792cc09f6f37df41fe29028fa1e87ccf794fcb5 Mon Sep 17 00:00:00 2001
+From af347fd0c3392b34b090fab325b0f2cbe69f90fe Mon Sep 17 00:00:00 2001
 From: consnop <consnop@users.noreply.github.com>
 Date: Tue, 10 Nov 2026 15:01:19 +0100
-Subject: [PATCH 3/9] Read the patched firmware feed file instead of the
+Subject: [PATCH 03/14] Read the patched firmware feed file instead of the
  releases API
 
 The patched firmware check listed consnop/PebbleOS's releases through
@@ -25,7 +25,7 @@ Claude-Session: https://claude.ai/code/session_01J4cyE5MpWNo2QG1iuNRXKQ
  2 files changed, 156 insertions(+), 55 deletions(-)
 
 diff --git a/pebble/src/commonMain/kotlin/coredevices/pebble/firmware/GithubReleases.kt b/pebble/src/commonMain/kotlin/coredevices/pebble/firmware/GithubReleases.kt
-index 9f839916..e5e86fdd 100644
+index 9f839916b..e5e86fdd4 100644
 --- a/pebble/src/commonMain/kotlin/coredevices/pebble/firmware/GithubReleases.kt
 +++ b/pebble/src/commonMain/kotlin/coredevices/pebble/firmware/GithubReleases.kt
 @@ -13,6 +13,7 @@ import io.ktor.client.call.body
@@ -165,7 +165,7 @@ index 9f839916..e5e86fdd 100644
 +    val sha256: String,
 +)
 diff --git a/pebble/src/commonTest/kotlin/coredevices/pebble/firmware/GithubReleasesPatchedTest.kt b/pebble/src/commonTest/kotlin/coredevices/pebble/firmware/GithubReleasesPatchedTest.kt
-index 98d8b26c..9e44ffed 100644
+index 98d8b26ca..9e44ffed4 100644
 --- a/pebble/src/commonTest/kotlin/coredevices/pebble/firmware/GithubReleasesPatchedTest.kt
 +++ b/pebble/src/commonTest/kotlin/coredevices/pebble/firmware/GithubReleasesPatchedTest.kt
 @@ -15,101 +15,138 @@ import io.rebble.libpebblecommon.metadata.WatchHardwarePlatform.CORE_OBELIX_PVT
@@ -351,5 +351,5 @@ index 98d8b26c..9e44ffed 100644
      }
  }
 -- 
-2.55.0
+2.98.0
 

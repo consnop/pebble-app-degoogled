@@ -1,7 +1,7 @@
-From 5cec080fb8be8150e7e377a07f9f5753b5b61e9a Mon Sep 17 00:00:00 2001
+From 6714b433d2b3bf5c8bb7509c35e8ff1bb88fc2aa Mon Sep 17 00:00:00 2001
 From: consnop <consnop@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 20:49:25 +0100
-Subject: [PATCH 7/9] Keep the phone awake while the watch waits for a
+Subject: [PATCH 07/14] Keep the phone awake while the watch waits for a
  dictation
 
 With the screen off, the phone suspended its CPU a few seconds after the
@@ -34,7 +34,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 libpebble3/src/commonMain/kotlin/com/anopticlabs/gravel/power/CpuWakeLock.kt
 
 diff --git a/libpebble3/src/androidMain/AndroidManifest.xml b/libpebble3/src/androidMain/AndroidManifest.xml
-index 93454fa8..d2d83398 100644
+index 93454fa86..d2d833986 100644
 --- a/libpebble3/src/androidMain/AndroidManifest.xml
 +++ b/libpebble3/src/androidMain/AndroidManifest.xml
 @@ -24,6 +24,9 @@
@@ -49,7 +49,7 @@ index 93454fa8..d2d83398 100644
      <uses-permission android:name="android.permission.REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND" />
 diff --git a/libpebble3/src/androidMain/kotlin/com/anopticlabs/gravel/power/AndroidCpuWakeLock.kt b/libpebble3/src/androidMain/kotlin/com/anopticlabs/gravel/power/AndroidCpuWakeLock.kt
 new file mode 100644
-index 00000000..bcb3a914
+index 000000000..bcb3a9147
 --- /dev/null
 +++ b/libpebble3/src/androidMain/kotlin/com/anopticlabs/gravel/power/AndroidCpuWakeLock.kt
 @@ -0,0 +1,21 @@
@@ -75,7 +75,7 @@ index 00000000..bcb3a914
 +    }
 +}
 diff --git a/libpebble3/src/androidMain/kotlin/io/rebble/libpebblecommon/di/LibPebbleModule.android.kt b/libpebble3/src/androidMain/kotlin/io/rebble/libpebblecommon/di/LibPebbleModule.android.kt
-index 8fdf397b..7338a5d6 100644
+index 8fdf397b8..7338a5d69 100644
 --- a/libpebble3/src/androidMain/kotlin/io/rebble/libpebblecommon/di/LibPebbleModule.android.kt
 +++ b/libpebble3/src/androidMain/kotlin/io/rebble/libpebblecommon/di/LibPebbleModule.android.kt
 @@ -1,6 +1,8 @@
@@ -97,7 +97,7 @@ index 8fdf397b..7338a5d6 100644
      single { get<AppContext>().context }
 diff --git a/libpebble3/src/commonMain/kotlin/com/anopticlabs/gravel/power/CpuWakeLock.kt b/libpebble3/src/commonMain/kotlin/com/anopticlabs/gravel/power/CpuWakeLock.kt
 new file mode 100644
-index 00000000..0037588e
+index 000000000..0037588e1
 --- /dev/null
 +++ b/libpebble3/src/commonMain/kotlin/com/anopticlabs/gravel/power/CpuWakeLock.kt
 @@ -0,0 +1,18 @@
@@ -120,7 +120,7 @@ index 00000000..0037588e
 +    }
 +}
 diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/audio/VoiceSessionCoordinator.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/audio/VoiceSessionCoordinator.kt
-index 25cca3dc..cb71af06 100644
+index 25cca3dc5..cb71af063 100644
 --- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/audio/VoiceSessionCoordinator.kt
 +++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/audio/VoiceSessionCoordinator.kt
 @@ -2,6 +2,7 @@ package io.rebble.libpebblecommon.connection.endpointmanager.audio
@@ -195,7 +195,7 @@ index 25cca3dc..cb71af06 100644
                  val late = transcription.await()
                  logger.i { "Lost voice session ${request.sessionId} finished late with ${describe(late)}" }
 diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/audio/VoiceSessionManager.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/audio/VoiceSessionManager.kt
-index 96c96998..f44b1111 100644
+index 96c969983..f44b11116 100644
 --- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/audio/VoiceSessionManager.kt
 +++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/audio/VoiceSessionManager.kt
 @@ -1,6 +1,7 @@
@@ -223,7 +223,7 @@ index 96c96998..f44b1111 100644
              _currentSession.value = CurrentSession(request, CompletableDeferred())
          },
 diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/di/LibPebbleModule.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/di/LibPebbleModule.kt
-index a2b1136b..c93918dc 100644
+index a2b1136b5..c93918dc4 100644
 --- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/di/LibPebbleModule.kt
 +++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/di/LibPebbleModule.kt
 @@ -3,6 +3,7 @@ package io.rebble.libpebblecommon.di
@@ -247,7 +247,7 @@ index a2b1136b..c93918dc 100644
  
                      // TODO we ccoouulllddd scope this further to inject more things that we still
 diff --git a/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/audio/VoiceSessionCoordinatorTest.kt b/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/audio/VoiceSessionCoordinatorTest.kt
-index 640970c6..69014d77 100644
+index 640970c64..69014d77a 100644
 --- a/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/audio/VoiceSessionCoordinatorTest.kt
 +++ b/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/audio/VoiceSessionCoordinatorTest.kt
 @@ -1,6 +1,7 @@
@@ -349,5 +349,5 @@ index 640970c6..69014d77 100644
      fun aResultAfterTheSetupClockButInsideTheRecordingClockIsDelivered() = runTest {
          val h = harness()
 -- 
-2.55.0
+2.98.0
 

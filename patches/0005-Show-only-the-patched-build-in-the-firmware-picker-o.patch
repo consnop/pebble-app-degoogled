@@ -1,7 +1,7 @@
-From ce487b73a0bc9aa5fefc89faf39c45d9420ecf45 Mon Sep 17 00:00:00 2001
+From 65950c74a1f0cce707094df2dffa5a17f8f22a39 Mon Sep 17 00:00:00 2001
 From: consnop <consnop@users.noreply.github.com>
 Date: Tue, 10 Nov 2026 15:42:44 +0100
-Subject: [PATCH 5/9] Show only the patched build in the firmware picker on
+Subject: [PATCH 05/14] Show only the patched build in the firmware picker on
  patched boards
 
 The "Choose a PebbleOS build" picker still listed Core's releases through
@@ -21,7 +21,7 @@ Claude-Session: https://claude.ai/code/session_01J4cyE5MpWNo2QG1iuNRXKQ
  3 files changed, 44 insertions(+), 2 deletions(-)
 
 diff --git a/pebble/src/commonMain/kotlin/coredevices/pebble/firmware/GithubReleases.kt b/pebble/src/commonMain/kotlin/coredevices/pebble/firmware/GithubReleases.kt
-index e5e86fdd..c4b8e3a4 100644
+index e5e86fdd4..c4b8e3a46 100644
 --- a/pebble/src/commonMain/kotlin/coredevices/pebble/firmware/GithubReleases.kt
 +++ b/pebble/src/commonMain/kotlin/coredevices/pebble/firmware/GithubReleases.kt
 @@ -82,6 +82,7 @@ class GithubReleases(
@@ -54,7 +54,7 @@ index e5e86fdd..c4b8e3a4 100644
       * Fork (consnop): the newest patched build released by consnop/PebbleOS, for the boards in
       * [PATCHED_REVISIONS], read from the `firmware-feed.json` its pipeline attaches to each release.
 diff --git a/pebble/src/commonTest/kotlin/com/anopticlabs/gravel/firmware/GithubReleasesBuildChoicesTest.kt b/pebble/src/commonTest/kotlin/com/anopticlabs/gravel/firmware/GithubReleasesBuildChoicesTest.kt
-index e8268529..ab5efd07 100644
+index e82685290..ab5efd076 100644
 --- a/pebble/src/commonTest/kotlin/com/anopticlabs/gravel/firmware/GithubReleasesBuildChoicesTest.kt
 +++ b/pebble/src/commonTest/kotlin/com/anopticlabs/gravel/firmware/GithubReleasesBuildChoicesTest.kt
 @@ -20,7 +20,6 @@ import io.rebble.libpebblecommon.metadata.WatchHardwarePlatform.CORE_ASTERIX
@@ -76,7 +76,7 @@ index e8268529..ab5efd07 100644
          }
          assertNotNull(expectations.lookup(offer.url))
 diff --git a/pebble/src/commonTest/kotlin/coredevices/pebble/firmware/GithubReleasesPatchedTest.kt b/pebble/src/commonTest/kotlin/coredevices/pebble/firmware/GithubReleasesPatchedTest.kt
-index 9e44ffed..a6b7aeda 100644
+index 9e44ffed4..a6b7aedab 100644
 --- a/pebble/src/commonTest/kotlin/coredevices/pebble/firmware/GithubReleasesPatchedTest.kt
 +++ b/pebble/src/commonTest/kotlin/coredevices/pebble/firmware/GithubReleasesPatchedTest.kt
 @@ -1,5 +1,6 @@
@@ -127,5 +127,5 @@ index 9e44ffed..a6b7aeda 100644
          const val FEED_URL = "https://github.com/consnop/PebbleOS/releases/latest/download/firmware-feed.json"
      }
 -- 
-2.55.0
+2.98.0
 

@@ -1,8 +1,8 @@
-From a7240225a1a4ccb80343bd8374bce5324760a33c Mon Sep 17 00:00:00 2001
+From 014d40f98a2896902ca2299157de76cd621a5a32 Mon Sep 17 00:00:00 2001
 From: consnop <consnop@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 20:53:05 +0100
-Subject: [PATCH 8/9] Upload dictation to the self-hosted server as AAC instead
- of WAV
+Subject: [PATCH 08/14] Upload dictation to the self-hosted server as AAC
+ instead of WAV
 
 The server path sent each dictation as 16 kHz 16-bit WAV, 32 KB per
 second of speech, under a 10 s timeout. On a public Wi-Fi with a slow
@@ -36,7 +36,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 util/src/commonMain/kotlin/com/anopticlabs/gravel/transcription/DictationAudioCompressor.kt
 
 diff --git a/composeApp/src/androidMain/kotlin/coredevices/coreapp/di/androidDefaultModule.kt b/composeApp/src/androidMain/kotlin/coredevices/coreapp/di/androidDefaultModule.kt
-index 9a789cad..f4629e54 100644
+index 9a789cad1..f4629e548 100644
 --- a/composeApp/src/androidMain/kotlin/coredevices/coreapp/di/androidDefaultModule.kt
 +++ b/composeApp/src/androidMain/kotlin/coredevices/coreapp/di/androidDefaultModule.kt
 @@ -12,6 +12,8 @@ import com.anopticlabs.gravel.pkjs.NetworkDenyEnforcement
@@ -57,7 +57,7 @@ index 9a789cad..f4629e54 100644
      singleOf(::NoOpAppUpdate) bind AppUpdate::class
      single {
 diff --git a/composeApp/src/commonMain/kotlin/coredevices/coreapp/di/utilModule.kt b/composeApp/src/commonMain/kotlin/coredevices/coreapp/di/utilModule.kt
-index d758cd44..c4614b6c 100644
+index d758cd44d..c4614b6c2 100644
 --- a/composeApp/src/commonMain/kotlin/coredevices/coreapp/di/utilModule.kt
 +++ b/composeApp/src/commonMain/kotlin/coredevices/coreapp/di/utilModule.kt
 @@ -159,7 +159,8 @@ val utilModule = module {
@@ -71,7 +71,7 @@ index d758cd44..c4614b6c 100644
      singleOf(::KirinkiTranscriptionService)
      // Fork: permanently signed out. UsersDaoImpl's auth-restoration observer
 diff --git a/util/src/androidHostTest/kotlin/coredevices/util/transcription/SelfHostedTranscriptionServiceTest.kt b/util/src/androidHostTest/kotlin/coredevices/util/transcription/SelfHostedTranscriptionServiceTest.kt
-index c2288fe0..778b9811 100644
+index c2288fe09..778b9811c 100644
 --- a/util/src/androidHostTest/kotlin/coredevices/util/transcription/SelfHostedTranscriptionServiceTest.kt
 +++ b/util/src/androidHostTest/kotlin/coredevices/util/transcription/SelfHostedTranscriptionServiceTest.kt
 @@ -2,6 +2,8 @@ package coredevices.util.transcription
@@ -189,7 +189,7 @@ index c2288fe0..778b9811 100644
          val h = Harness { respond(jsonOk("ok"), HttpStatusCode.OK) }
 diff --git a/util/src/androidMain/kotlin/com/anopticlabs/gravel/transcription/AacDictationCompressor.kt b/util/src/androidMain/kotlin/com/anopticlabs/gravel/transcription/AacDictationCompressor.kt
 new file mode 100644
-index 00000000..4fc6d901
+index 000000000..4fc6d901a
 --- /dev/null
 +++ b/util/src/androidMain/kotlin/com/anopticlabs/gravel/transcription/AacDictationCompressor.kt
 @@ -0,0 +1,93 @@
@@ -288,7 +288,7 @@ index 00000000..4fc6d901
 +}
 diff --git a/util/src/commonMain/kotlin/com/anopticlabs/gravel/transcription/DictationAudioCompressor.kt b/util/src/commonMain/kotlin/com/anopticlabs/gravel/transcription/DictationAudioCompressor.kt
 new file mode 100644
-index 00000000..651d891a
+index 000000000..651d891a9
 --- /dev/null
 +++ b/util/src/commonMain/kotlin/com/anopticlabs/gravel/transcription/DictationAudioCompressor.kt
 @@ -0,0 +1,13 @@
@@ -306,7 +306,7 @@ index 00000000..651d891a
 +    suspend fun compress(pcm16: ByteArray, sampleRate: Int): AudioUpload
 +}
 diff --git a/util/src/commonMain/kotlin/coredevices/util/transcription/SelfHostedTranscriptionService.kt b/util/src/commonMain/kotlin/coredevices/util/transcription/SelfHostedTranscriptionService.kt
-index b34b524c..33b45bc0 100644
+index b34b524c4..33b45bc05 100644
 --- a/util/src/commonMain/kotlin/coredevices/util/transcription/SelfHostedTranscriptionService.kt
 +++ b/util/src/commonMain/kotlin/coredevices/util/transcription/SelfHostedTranscriptionService.kt
 @@ -1,6 +1,8 @@
@@ -442,5 +442,5 @@ index b34b524c..33b45bc0 100644
              )
              append("response_format", "json")
 -- 
-2.55.0
+2.98.0
 

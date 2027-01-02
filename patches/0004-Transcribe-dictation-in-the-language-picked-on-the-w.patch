@@ -1,7 +1,8 @@
-From f5eec2cc1eaf5387bcfb97fa0153a46e93f9046f Mon Sep 17 00:00:00 2001
+From ba98d693bbb2c57068fae3c04926574ba5823310 Mon Sep 17 00:00:00 2001
 From: consnop <consnop@users.noreply.github.com>
 Date: Tue, 10 Nov 2026 15:15:47 +0100
-Subject: [PATCH 4/9] Transcribe dictation in the language picked on the watch
+Subject: [PATCH 04/14] Transcribe dictation in the language picked on the
+ watch
 
 consnop's patched PebbleOS lets the dictation screen pick the spoken
 language (SK / EN / DE). It sends the ISO 639-1 code with the session
@@ -36,7 +37,7 @@ Claude-Session: https://claude.ai/code/session_01J4cyE5MpWNo2QG1iuNRXKQ
  create mode 100644 libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/packets/VoiceLanguagePacketTest.kt
 
 diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/audio/VoiceSessionCoordinator.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/audio/VoiceSessionCoordinator.kt
-index 4df893f7..25cca3dc 100644
+index 4df893f72..25cca3dc5 100644
 --- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/audio/VoiceSessionCoordinator.kt
 +++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/audio/VoiceSessionCoordinator.kt
 @@ -18,6 +18,7 @@ import io.rebble.libpebblecommon.voice.TranscriptionWord
@@ -97,7 +98,7 @@ index 4df893f7..25cca3dc 100644
      }
  
 diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/audio/VoiceSessionManager.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/audio/VoiceSessionManager.kt
-index 24e3b72c..96c96998 100644
+index 24e3b72cd..96c969983 100644
 --- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/audio/VoiceSessionManager.kt
 +++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/audio/VoiceSessionManager.kt
 @@ -123,6 +123,7 @@ class VoiceSessionManager(
@@ -109,7 +110,7 @@ index 24e3b72c..96c96998 100644
              _currentSession.value = CurrentSession(request, CompletableDeferred())
          },
 diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/packets/Voice.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/packets/Voice.kt
-index be8433e0..e8d863d2 100644
+index be8433e06..e8d863d2e 100644
 --- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/packets/Voice.kt
 +++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/packets/Voice.kt
 @@ -27,6 +27,9 @@ sealed class OutgoingVoicePacket(command: VoiceCommand) :
@@ -164,7 +165,7 @@ index be8433e0..e8d863d2 100644
  }
 \ No newline at end of file
 diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/services/VoiceService.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/services/VoiceService.kt
-index 2f3b4859..2fdecc97 100644
+index 2f3b4859e..2fdecc972 100644
 --- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/services/VoiceService.kt
 +++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/services/VoiceService.kt
 @@ -2,6 +2,7 @@ package io.rebble.libpebblecommon.services
@@ -225,7 +226,7 @@ index 2f3b4859..2fdecc97 100644
  }
 \ No newline at end of file
 diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/voice/TranscriptionProvider.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/voice/TranscriptionProvider.kt
-index 5eeab16c..d286b540 100644
+index 5eeab16c9..d286b540a 100644
 --- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/voice/TranscriptionProvider.kt
 +++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/voice/TranscriptionProvider.kt
 @@ -9,6 +9,19 @@ interface TranscriptionProvider {
@@ -249,7 +250,7 @@ index 5eeab16c..d286b540 100644
  }
  
 diff --git a/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/audio/VoiceSessionCoordinatorTest.kt b/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/audio/VoiceSessionCoordinatorTest.kt
-index d4aba072..640970c6 100644
+index d4aba0722..640970c64 100644
 --- a/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/audio/VoiceSessionCoordinatorTest.kt
 +++ b/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/audio/VoiceSessionCoordinatorTest.kt
 @@ -75,14 +75,28 @@ class VoiceSessionCoordinatorTest {
@@ -364,7 +365,7 @@ index d4aba072..640970c6 100644
          val h = harness()
 diff --git a/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/packets/VoiceLanguagePacketTest.kt b/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/packets/VoiceLanguagePacketTest.kt
 new file mode 100644
-index 00000000..5f2cdebd
+index 000000000..5f2cdebd5
 --- /dev/null
 +++ b/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/packets/VoiceLanguagePacketTest.kt
 @@ -0,0 +1,65 @@
@@ -434,7 +435,7 @@ index 00000000..5f2cdebd
 +    }
 +}
 diff --git a/pebble/src/commonMain/kotlin/coredevices/pebble/services/HybridTranscription.kt b/pebble/src/commonMain/kotlin/coredevices/pebble/services/HybridTranscription.kt
-index 78b1f15d..394cc5bb 100644
+index 78b1f15dc..394cc5bb3 100644
 --- a/pebble/src/commonMain/kotlin/coredevices/pebble/services/HybridTranscription.kt
 +++ b/pebble/src/commonMain/kotlin/coredevices/pebble/services/HybridTranscription.kt
 @@ -64,11 +64,18 @@ class HybridTranscription(
@@ -470,7 +471,7 @@ index 78b1f15d..394cc5bb 100644
                      dictionaryContext = recentContacts,
                      sampleRate = WATCH_SPEEX_SAMPLE_RATE,
 diff --git a/pebble/src/commonMain/kotlin/coredevices/pebble/services/STTRouter.kt b/pebble/src/commonMain/kotlin/coredevices/pebble/services/STTRouter.kt
-index e6cc58ca..ae14d5ef 100644
+index e6cc58ca4..ae14d5ef6 100644
 --- a/pebble/src/commonMain/kotlin/coredevices/pebble/services/STTRouter.kt
 +++ b/pebble/src/commonMain/kotlin/coredevices/pebble/services/STTRouter.kt
 @@ -52,15 +52,24 @@ class STTRouter(
@@ -501,5 +502,5 @@ index e6cc58ca..ae14d5ef 100644
  
          require(encoderInfo is VoiceEncoderInfo.Speex) {
 -- 
-2.55.0
+2.98.0
 

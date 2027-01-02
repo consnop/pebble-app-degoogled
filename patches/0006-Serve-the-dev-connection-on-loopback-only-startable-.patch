@@ -1,8 +1,8 @@
-From 637d477499dd0346708fcd1d4cbfddadd765c86f Mon Sep 17 00:00:00 2001
+From 7efaf70f8d9f9be599f535eef30fe9e67bbb7a48 Mon Sep 17 00:00:00 2001
 From: consnop <consnop@users.noreply.github.com>
 Date: Tue, 24 Nov 2026 11:18:30 +0100
-Subject: [PATCH 6/9] Serve the dev connection on loopback only, startable from
- adb
+Subject: [PATCH 06/14] Serve the dev connection on loopback only, startable
+ from adb
 
 The dev connection server bound 0.0.0.0:9000 with no authentication, so
 with "Use LAN developer connection" on, anyone on the same Wi-Fi could
@@ -35,7 +35,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 libpebble3/src/jvmTest/kotlin/io/rebble/libpebblecommon/connection/devconnection/DevConnectionServerTest.kt
 
 diff --git a/DESIGN_NOTES.md b/DESIGN_NOTES.md
-index b36a0116..7f649e37 100644
+index b36a0116d..7f649e37e 100644
 --- a/DESIGN_NOTES.md
 +++ b/DESIGN_NOTES.md
 @@ -21,12 +21,16 @@ The same idea applies to the manifest. Upstream declares four adb-driven
@@ -61,7 +61,7 @@ index b36a0116..7f649e37 100644
  `androidApp/src/debug/AndroidManifest.xml` and gated on the same
  permission: `SttDebugReceiver` sets the four dictation debug hooks and the
 diff --git a/KNOWN_ISSUES.md b/KNOWN_ISSUES.md
-index 7253a666..8001e5da 100644
+index 7253a6666..8001e5da8 100644
 --- a/KNOWN_ISSUES.md
 +++ b/KNOWN_ISSUES.md
 @@ -449,26 +449,6 @@ one of the types that `VerifyApkContents` lists, three Java UDP socket
@@ -92,7 +92,7 @@ index 7253a666..8001e5da 100644
  
  **Status: accepted.**
 diff --git a/androidApp/build.gradle.kts b/androidApp/build.gradle.kts
-index 09942b78..6c224881 100644
+index 09942b789..6c2248813 100644
 --- a/androidApp/build.gradle.kts
 +++ b/androidApp/build.gradle.kts
 @@ -262,6 +262,7 @@ val allowedExportedComponents = setOf(
@@ -104,7 +104,7 @@ index 09942b78..6c224881 100644
      "provider|io.rebble.libpebblecommon.pebblekit.classic.PebbleKitProvider|perm=|read=|write=",
  )
 diff --git a/androidApp/src/release/AndroidManifest.xml b/androidApp/src/release/AndroidManifest.xml
-index a4df6517..4088e364 100644
+index a4df6517e..4088e364a 100644
 --- a/androidApp/src/release/AndroidManifest.xml
 +++ b/androidApp/src/release/AndroidManifest.xml
 @@ -4,18 +4,20 @@
@@ -147,7 +147,7 @@ index a4df6517..4088e364 100644
              android:name="coredevices.coreapp.debug.SetSettingReceiver"
              tools:node="remove" />
 diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/devconnection/DevConnectionLANServer.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/devconnection/DevConnectionLANServer.kt
-index 149a0fb6..ffe62c9d 100644
+index 149a0fb62..ffe62c9d6 100644
 --- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/devconnection/DevConnectionLANServer.kt
 +++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/devconnection/DevConnectionLANServer.kt
 @@ -51,6 +51,7 @@ import kotlinx.io.files.SystemFileSystem
@@ -180,7 +180,7 @@ index 149a0fb6..ffe62c9d 100644
  
 diff --git a/libpebble3/src/jvmTest/kotlin/io/rebble/libpebblecommon/connection/devconnection/DevConnectionServerTest.kt b/libpebble3/src/jvmTest/kotlin/io/rebble/libpebblecommon/connection/devconnection/DevConnectionServerTest.kt
 new file mode 100644
-index 00000000..acbd263b
+index 000000000..acbd263b8
 --- /dev/null
 +++ b/libpebble3/src/jvmTest/kotlin/io/rebble/libpebblecommon/connection/devconnection/DevConnectionServerTest.kt
 @@ -0,0 +1,61 @@
@@ -246,7 +246,7 @@ index 00000000..acbd263b
 +    }
 +}
 diff --git a/pebble/src/commonMain/kotlin/coredevices/pebble/ui/WatchSettingsScreen.kt b/pebble/src/commonMain/kotlin/coredevices/pebble/ui/WatchSettingsScreen.kt
-index 7fe0fe53..777494d8 100644
+index 7fe0fe534..777494d8e 100644
 --- a/pebble/src/commonMain/kotlin/coredevices/pebble/ui/WatchSettingsScreen.kt
 +++ b/pebble/src/commonMain/kotlin/coredevices/pebble/ui/WatchSettingsScreen.kt
 @@ -1857,8 +1857,8 @@ fun rememberSettingsItemsState(navBarNav: NavBarNav?, snackbarDisplay: SnackbarD
@@ -261,7 +261,7 @@ index 7fe0fe53..777494d8 100644
                      section = Section.Connectivity,
                      checked = libPebbleConfig.watchConfig.lanDevConnection,
 diff --git a/pebble/src/commonMain/kotlin/coredevices/pebble/ui/WatchesScreen.kt b/pebble/src/commonMain/kotlin/coredevices/pebble/ui/WatchesScreen.kt
-index 208b22b6..dc07fa95 100644
+index 208b22b6e..dc07fa958 100644
 --- a/pebble/src/commonMain/kotlin/coredevices/pebble/ui/WatchesScreen.kt
 +++ b/pebble/src/commonMain/kotlin/coredevices/pebble/ui/WatchesScreen.kt
 @@ -180,6 +180,7 @@ import io.rebble.libpebblecommon.connection.PebbleDevice
@@ -316,5 +316,5 @@ index 208b22b6..dc07fa95 100644
                      } else {
                          Box(
 -- 
-2.55.0
+2.98.0
 

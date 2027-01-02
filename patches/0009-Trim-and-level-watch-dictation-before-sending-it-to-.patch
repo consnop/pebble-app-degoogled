@@ -1,7 +1,7 @@
-From 743e51c2d7e4042bcacd8d7d8070eb8e2b0d09a0 Mon Sep 17 00:00:00 2001
+From 6b0357dd407614827dd4819da22ff7ea3ba35184 Mon Sep 17 00:00:00 2001
 From: consnop <consnop@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 12:34:04 +0100
-Subject: [PATCH 9/9] Trim and level watch dictation before sending it to the
+Subject: [PATCH 09/14] Trim and level watch dictation before sending it to the
  server
 
 Recordings from a Pebble Time 2 open with a ~70 ms burst at about
@@ -29,7 +29,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 util/src/commonTest/kotlin/com/anopticlabs/gravel/transcription/DictationLevelTest.kt
 
 diff --git a/util/src/androidHostTest/kotlin/coredevices/util/transcription/SelfHostedTranscriptionServiceTest.kt b/util/src/androidHostTest/kotlin/coredevices/util/transcription/SelfHostedTranscriptionServiceTest.kt
-index 778b9811..ad1957d1 100644
+index 778b9811c..ad1957d1a 100644
 --- a/util/src/androidHostTest/kotlin/coredevices/util/transcription/SelfHostedTranscriptionServiceTest.kt
 +++ b/util/src/androidHostTest/kotlin/coredevices/util/transcription/SelfHostedTranscriptionServiceTest.kt
 @@ -215,7 +215,8 @@ class SelfHostedTranscriptionServiceTest {
@@ -44,7 +44,7 @@ index 778b9811..ad1957d1 100644
          assertTrue(body.contains("M4A-MARKER") && !body.contains("RIFF"), body)
 diff --git a/util/src/commonMain/kotlin/com/anopticlabs/gravel/transcription/DictationLevel.kt b/util/src/commonMain/kotlin/com/anopticlabs/gravel/transcription/DictationLevel.kt
 new file mode 100644
-index 00000000..0ada70ae
+index 000000000..0ada70ae8
 --- /dev/null
 +++ b/util/src/commonMain/kotlin/com/anopticlabs/gravel/transcription/DictationLevel.kt
 @@ -0,0 +1,64 @@
@@ -113,7 +113,7 @@ index 00000000..0ada70ae
 +private const val MAX_GAIN = 20.0 // +26 dB
 +private const val KNEE = 0.5
 diff --git a/util/src/commonMain/kotlin/coredevices/util/transcription/SelfHostedTranscriptionService.kt b/util/src/commonMain/kotlin/coredevices/util/transcription/SelfHostedTranscriptionService.kt
-index 33b45bc0..a49833c4 100644
+index 33b45bc05..a49833c4d 100644
 --- a/util/src/commonMain/kotlin/coredevices/util/transcription/SelfHostedTranscriptionService.kt
 +++ b/util/src/commonMain/kotlin/coredevices/util/transcription/SelfHostedTranscriptionService.kt
 @@ -3,6 +3,7 @@ package coredevices.util.transcription
@@ -135,7 +135,7 @@ index 33b45bc0..a49833c4 100644
          val client = dictationClients.clientFor(url, wifiOnly)
 diff --git a/util/src/commonTest/kotlin/com/anopticlabs/gravel/transcription/DictationLevelTest.kt b/util/src/commonTest/kotlin/com/anopticlabs/gravel/transcription/DictationLevelTest.kt
 new file mode 100644
-index 00000000..5d5cf6b2
+index 000000000..5d5cf6b2c
 --- /dev/null
 +++ b/util/src/commonTest/kotlin/com/anopticlabs/gravel/transcription/DictationLevelTest.kt
 @@ -0,0 +1,85 @@
@@ -225,5 +225,5 @@ index 00000000..5d5cf6b2
 +    }
 +}
 -- 
-2.55.0
+2.98.0
 
