@@ -132,6 +132,10 @@ class AttributesListBuilder internal constructor() {
         attributes.add(BaseAttribute.UIntAttribute(TimelineAttribute.LastUpdated, block().epochSeconds.toUInt()))
     }
 
+    fun timestamp(block: () -> Instant) {
+        attributes.add(BaseAttribute.UIntAttribute(TimelineAttribute.Timestamp, block().epochSeconds.toUInt()))
+    }
+
     fun launchCode(block: () -> UInt) {
         attributes.add(BaseAttribute.UIntAttribute(TimelineAttribute.LaunchCode, block()))
     }

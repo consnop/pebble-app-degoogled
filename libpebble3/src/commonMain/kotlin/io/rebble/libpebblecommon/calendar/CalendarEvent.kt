@@ -17,6 +17,7 @@ import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toInstant
 import kotlinx.datetime.toLocalDateTime
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.days
 import kotlin.uuid.Uuid
 
 data class CalendarEvent(
@@ -113,6 +114,9 @@ object CalendarPinInternalType {
     const val DECLINE = "calendar_decline"
     const val CANCEL = "calendar_cancel"
     const val MOVE = "calendar_move"
+    const val RENAME = "calendar_rename"
+    const val PLACE = "calendar_place"
+    const val REMINDER = "calendar_reminder"
     const val DELETE = "calendar_delete"
 }
 
@@ -123,7 +127,10 @@ private object DefaultTitles {
     const val MAYBE = "Maybe"
     const val DECLINE = "Decline"
     const val CANCEL = "Cancel"
-    const val MOVE = "Move"
+    const val MOVE = "Change time"
+    const val RENAME = "Rename"
+    const val PLACE = "Change place"
+    const val REMINDER = "Reminder"
     const val DELETE = "Delete"
 }
 
@@ -232,21 +239,37 @@ fun CalendarEvent.toTimelinePin(
                 }
             }
         }
-        // Move and Delete change the event in the phone's calendar. No Remove action, which would
-        // delete only the pin: the next PhoneCalendarSyncer pass re-creates that while the event
-        // exists.
+        // These change the event in the phone's calendar. No Remove action, which would delete only
+        // the pin: the next PhoneCalendarSyncer pass re-creates that while the event exists.
         if (supportsRsvpActions && canModify) {
-            // When someone else's event takes place isn't ours to change
+            // What someone else's event is, and when and where, isn't ours to change
             val self = attendees.find { it.isCurrentUser }
             if (attendees.isEmpty() || self?.isOrganizer == true) {
-                // Firmware that knows DisplayTime lets the user pick any day, and a time if it is 1.
+                // Firmware that knows DisplayTime lets the user pick any days, and times if it is 1.
                 // Other firmware offers to postpone the event.
                 action(TimelineItem.Action.Type.Postpone, CalendarPinInternalType.MOVE) {
                     attributes {
                         title { DefaultTitles.MOVE }
                         uByte(TimelineAttribute.DisplayTime) { if (allDay) 0u else 1u }
+                        // Of an all-day event midnight UTC of the last day, not of the next
+                        timestamp { if (allDay) maxOf(startTime, endTime - 1.days) else endTime }
                     }
                 }
+                action(TimelineItem.Action.Type.Response, CalendarPinInternalType.RENAME) {
+                    attributes {
+                        title { DefaultTitles.RENAME }
+                        uByte(TimelineAttribute.EmojiSupported) { ONLY_DICTATION }
+                    }
+                }
+                action(TimelineItem.Action.Type.Response, CalendarPinInternalType.PLACE) {
+                    attributes {
+                        title { DefaultTitles.PLACE }
+                        uByte(TimelineAttribute.EmojiSupported) { ONLY_DICTATION }
+                    }
+                }
+            }
+            action(TimelineItem.Action.Type.Generic, CalendarPinInternalType.REMINDER) {
+                attributes { title { DefaultTitles.REMINDER } }
             }
             action(TimelineItem.Action.Type.Generic, CalendarPinInternalType.DELETE) {
                 attributes { title { DefaultTitles.DELETE } }
@@ -254,6 +277,9 @@ fun CalendarEvent.toTimelinePin(
         }
     }
 }
+
+/** Value of [TimelineAttribute.EmojiSupported]. */
+private const val ONLY_DICTATION: UByte = 2u
 
 data class EventAttendee(
     val name: String?,

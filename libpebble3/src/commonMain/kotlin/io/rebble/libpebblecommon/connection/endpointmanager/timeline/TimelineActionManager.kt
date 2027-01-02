@@ -3,7 +3,6 @@ package io.rebble.libpebblecommon.connection.endpointmanager.timeline
 import co.touchlab.kermit.Logger
 import com.anopticlabs.gravel.watchapp.InjectedWatchAppCaptures
 import io.rebble.libpebblecommon.SystemAppIDs.CALENDAR_APP_UUID
-import io.rebble.libpebblecommon.calendar.CalendarPinInternalType
 import io.rebble.libpebblecommon.calendar.PlatformCalendarActionHandler
 import io.rebble.libpebblecommon.database.dao.TimelineNotificationRealDao
 import io.rebble.libpebblecommon.database.dao.TimelinePinRealDao
@@ -14,6 +13,7 @@ import io.rebble.libpebblecommon.database.entity.TimelineReminder
 import io.rebble.libpebblecommon.di.ConnectionCoroutineScope
 import io.rebble.libpebblecommon.packets.blobdb.TimelineIcon
 import io.rebble.libpebblecommon.packets.blobdb.TimelineItem
+import io.rebble.libpebblecommon.services.blobdb.TimelineActionQuestion
 import io.rebble.libpebblecommon.services.blobdb.TimelineActionResult
 import io.rebble.libpebblecommon.services.blobdb.TimelineService
 import kotlinx.coroutines.flow.launchIn
@@ -55,6 +55,10 @@ class TimelineActionManager(
         pin: TimelinePin,
         invocation: TimelineService.TimelineActionInvocation,
     ): TimelineActionResult {
+        val isCalendarPin = pin.content.parentId == CALENDAR_APP_UUID
+        if (isCalendarPin && invocation.actionId.toInt() >= TimelineActionQuestion.FIRST_ID) {
+            return calendarActionHandler.choose(pin, invocation.actionId).also { removePinIfGone(it, pin) }
+        }
         val action = pin.content.actions.firstOrNull { it.actionID == invocation.actionId }
             ?: run {
                 logger.w {
@@ -71,18 +75,17 @@ class TimelineActionManager(
                     title = "Removed",
                 )
             }
-            pin.content.parentId == CALENDAR_APP_UUID -> calendarActionHandler(
-                pin, action, invocation.attributes,
-            ).also {
-                val isGone = action.internalType == CalendarPinInternalType.DELETE ||
-                    action.internalType == CalendarPinInternalType.MOVE
-                if (it.success && isGone) {
-                    // Right away, not only with the next sync, which adds a moved event's new pin
-                    pinDao.markForDeletionWithReminders(invocation.itemId, reminderDao)
-                }
-            }
+            isCalendarPin -> calendarActionHandler(pin, action, invocation.attributes)
+                .also { removePinIfGone(it, pin) }
             // Gravel: a pin of a watch app the embedder runs itself
             else -> watchAppCaptures.onPinAction(pin, action) ?: failedResult()
+        }
+    }
+
+    /** Right away, not only with the next calendar sync, which adds the new pin of a moved event. */
+    private suspend fun removePinIfGone(result: TimelineActionResult, pin: TimelinePin) {
+        if (result.success && result.removesPin) {
+            pinDao.markForDeletionWithReminders(pin.itemId, reminderDao)
         }
     }
 

@@ -229,7 +229,8 @@ open class TimelineAction(message: Message) : PebblePacket(endpoint) {
 
     enum class Message(val value: UByte) {
         InvokeAction(0x02u),
-        ActionResponse(0x11u)
+        ActionResponse(0x11u),
+        ActionQuestion(0x12u)
     }
 
     class InvokeAction(
@@ -260,6 +261,24 @@ open class TimelineAction(message: Message) : PebblePacket(endpoint) {
         val response = SUByte(m, response)
         val numAttributes = SUByte(m, attributes.size.toUByte())
         val attributes = SFixedList(m, attributes.size, attributes, ::Attribute)
+    }
+
+    /** Answers an action with more of them to choose from. The watch invokes the chosen one on the same item. */
+    class ActionQuestion(
+        itemID: Uuid = Uuid.NIL,
+        attributes: List<Attribute> = listOf(),
+        actions: List<TimelineItem.Action> = listOf(),
+    ) : TimelineAction(
+        Message.ActionQuestion
+    ) {
+        val itemID = SUUID(m, itemID)
+        val response = SUByte(m, 0x10u)
+        val numAttributes = SUByte(m, attributes.size.toUByte())
+        val numActions = SUByte(m, actions.size.toUByte())
+        val attributes = SFixedList(m, attributes.size, attributes, ::Attribute)
+        val actions = SFixedList(m, actions.size, actions) {
+            TimelineItem.Action(0u, TimelineItem.Action.Type.Empty, emptyList())
+        }
     }
 
     companion object {
@@ -298,6 +317,9 @@ enum class TimelineAttribute(val id: UByte, val maxLength: Int = -1) {
     SecondaryColor(0x1Du),
     AppName(30u, 40),
     DisplayRecurring(0x1Fu),
+
+    /** Of a Response action: 0 = no emoji, 1 = emoji, 2 = only dictation (patched firmware). */
+    EmojiSupported(0x21u),
     ShortSubtitle(0x24u, 64),
     Timestamp(0x25u),
     DisplayTime(0x26u),

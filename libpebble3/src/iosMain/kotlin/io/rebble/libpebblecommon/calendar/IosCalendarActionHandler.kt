@@ -21,10 +21,14 @@ class IosCalendarActionHandler : PlatformCalendarActionHandler {
         attributes: List<TimelineItem.Attribute>,
     ): TimelineActionResult {
         logger.w { "Unsupported action: $action" }
-        return TimelineActionResult(
-            success = false,
-            icon = TimelineIcon.ResultFailed,
-            title = "Unsupported"
-        )
+        return unsupported()
     }
+
+    override suspend fun choose(pin: TimelinePin, actionId: UByte): TimelineActionResult = unsupported()
+
+    private fun unsupported() = TimelineActionResult(
+        success = false,
+        icon = TimelineIcon.ResultFailed,
+        title = "Unsupported"
+    )
 }

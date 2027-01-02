@@ -12,4 +12,7 @@ interface PlatformCalendarActionHandler {
         action: BaseAction,
         attributes: List<TimelineItem.Attribute>,
     ): TimelineActionResult
+
+    /** The answer to a [io.rebble.libpebblecommon.services.blobdb.TimelineActionQuestion] about the pin. */
+    suspend fun choose(pin: TimelinePin, actionId: UByte): TimelineActionResult
 }
