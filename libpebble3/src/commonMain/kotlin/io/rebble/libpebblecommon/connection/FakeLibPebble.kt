@@ -505,6 +505,9 @@ class FakeLibPebble : LibPebble {
     override fun delete(pinUuid: Uuid) {
     }
 
+    override suspend fun syncPins(parentId: Uuid, pins: List<TimelinePin>) {
+    }
+
     override fun vibePatterns(): Flow<List<VibePattern>> {
         return flow {
             emit(

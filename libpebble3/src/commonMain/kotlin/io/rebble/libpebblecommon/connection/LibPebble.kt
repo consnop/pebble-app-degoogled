@@ -218,6 +218,12 @@ interface Weather {
 interface Timeline {
     fun insertOrReplace(pin: TimelinePin)
     fun delete(pinUuid: Uuid)
+
+    /**
+     * Gravel: makes [pins] the only pins of the watch app [parentId], telling them apart by their
+     * backingId. An app that isn't in the locker gets none.
+     */
+    suspend fun syncPins(parentId: Uuid, pins: List<TimelinePin>)
 }
 
 interface Errors {

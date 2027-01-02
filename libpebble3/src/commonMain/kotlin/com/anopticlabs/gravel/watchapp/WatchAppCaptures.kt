@@ -1,8 +1,11 @@
 package com.anopticlabs.gravel.watchapp
 
 import co.touchlab.kermit.Logger
+import io.rebble.libpebblecommon.database.entity.BaseAction
+import io.rebble.libpebblecommon.database.entity.TimelinePin
 import io.rebble.libpebblecommon.services.appmessage.AppMessageData
 import io.rebble.libpebblecommon.services.appmessage.AppMessageDictionary
+import io.rebble.libpebblecommon.services.blobdb.TimelineActionResult
 import io.rebble.libpebblecommon.voice.VoiceEncoderInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
@@ -39,6 +42,12 @@ interface NativeWatchApp {
 
     /** Runs while [appUuid] is the watch's running app; cancelled when the app stops or the watch disconnects. */
     suspend fun run(link: NativeWatchAppLink)
+
+    /**
+     * Carries out [action], picked on the watch for [pin], one of this app's timeline pins. The app
+     * need not be running. Null if it doesn't know the action.
+     */
+    suspend fun onPinAction(pin: TimelinePin, action: BaseAction): TimelineActionResult? = null
 }
 
 /** The running [NativeWatchApp]'s AppMessage link. */
@@ -60,6 +69,10 @@ class InjectedWatchAppCaptures(
 ) {
     /** Whether the embedder handles [appUuid] itself, so no one else may start a session for it. */
     fun claims(appUuid: Uuid): Boolean = captures?.appUuid == appUuid || nativeApps.any { it.appUuid == appUuid }
+
+    /** Has the native app [pin] belongs to carry out [action]; null if there is none or it doesn't know the action. */
+    suspend fun onPinAction(pin: TimelinePin, action: BaseAction): TimelineActionResult? =
+        nativeApps.firstOrNull { it.appUuid == pin.content.parentId }?.onPinAction(pin, action)
 }
 
 /**

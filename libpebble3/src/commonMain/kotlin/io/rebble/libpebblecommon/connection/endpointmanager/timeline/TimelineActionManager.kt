@@ -1,6 +1,7 @@
 package io.rebble.libpebblecommon.connection.endpointmanager.timeline
 
 import co.touchlab.kermit.Logger
+import com.anopticlabs.gravel.watchapp.InjectedWatchAppCaptures
 import io.rebble.libpebblecommon.SystemAppIDs.CALENDAR_APP_UUID
 import io.rebble.libpebblecommon.calendar.PlatformCalendarActionHandler
 import io.rebble.libpebblecommon.database.dao.TimelineNotificationRealDao
@@ -37,6 +38,7 @@ class TimelineActionManager(
     private val actionOverrides: ActionOverrides,
     private val pinDao: TimelinePinRealDao,
     private val reminderDao: TimelineReminderRealDao,
+    private val watchAppCaptures: InjectedWatchAppCaptures,
 ) {
     companion object {
         private val logger = Logger.withTag(TimelineActionManager::class.simpleName!!)
@@ -69,7 +71,8 @@ class TimelineActionManager(
                 )
             }
             pin.content.parentId == CALENDAR_APP_UUID -> calendarActionHandler(pin, action)
-            else -> failedResult()
+            // Gravel: a pin of a watch app the embedder runs itself
+            else -> watchAppCaptures.onPinAction(pin, action) ?: failedResult()
         }
     }
 
