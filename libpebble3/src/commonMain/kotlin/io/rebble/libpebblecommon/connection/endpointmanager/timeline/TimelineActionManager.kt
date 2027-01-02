@@ -3,6 +3,7 @@ package io.rebble.libpebblecommon.connection.endpointmanager.timeline
 import co.touchlab.kermit.Logger
 import com.anopticlabs.gravel.watchapp.InjectedWatchAppCaptures
 import io.rebble.libpebblecommon.SystemAppIDs.CALENDAR_APP_UUID
+import io.rebble.libpebblecommon.calendar.CalendarPinInternalType
 import io.rebble.libpebblecommon.calendar.PlatformCalendarActionHandler
 import io.rebble.libpebblecommon.database.dao.TimelineNotificationRealDao
 import io.rebble.libpebblecommon.database.dao.TimelinePinRealDao
@@ -70,7 +71,16 @@ class TimelineActionManager(
                     title = "Removed",
                 )
             }
-            pin.content.parentId == CALENDAR_APP_UUID -> calendarActionHandler(pin, action)
+            pin.content.parentId == CALENDAR_APP_UUID -> calendarActionHandler(
+                pin, action, invocation.attributes,
+            ).also {
+                val isGone = action.internalType == CalendarPinInternalType.DELETE ||
+                    action.internalType == CalendarPinInternalType.MOVE
+                if (it.success && isGone) {
+                    // Right away, not only with the next sync, which adds a moved event's new pin
+                    pinDao.markForDeletionWithReminders(invocation.itemId, reminderDao)
+                }
+            }
             // Gravel: a pin of a watch app the embedder runs itself
             else -> watchAppCaptures.onPinAction(pin, action) ?: failedResult()
         }

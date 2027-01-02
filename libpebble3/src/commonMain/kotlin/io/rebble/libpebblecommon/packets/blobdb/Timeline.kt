@@ -123,7 +123,8 @@ class TimelineItem(
             OpenWatchapp(0x07u),
             Empty(0x08u),
             Remove(0x09u),
-            OpenPin(0x0au);
+            OpenPin(0x0au),
+            Postpone(0x11u);
 
             companion object {
                 fun fromValue(value: UByte): Type {

@@ -34,6 +34,8 @@ data class CalendarEvent(
     val availability: Availability,
     val status: Status,
     val baseEventId: String,
+    /** Whether the event is in a calendar we may change, on a platform where we can do so. */
+    val canModify: Boolean = false,
 ) {
     enum class Availability {
         Free,
@@ -110,6 +112,8 @@ object CalendarPinInternalType {
     const val MAYBE = "calendar_maybe"
     const val DECLINE = "calendar_decline"
     const val CANCEL = "calendar_cancel"
+    const val MOVE = "calendar_move"
+    const val DELETE = "calendar_delete"
 }
 
 /** Default English titles shown on the watch. Safe to localize without affecting dispatch. */
@@ -119,6 +123,8 @@ private object DefaultTitles {
     const val MAYBE = "Maybe"
     const val DECLINE = "Decline"
     const val CANCEL = "Cancel"
+    const val MOVE = "Move"
+    const val DELETE = "Delete"
 }
 
 fun CalendarEvent.toTimelinePin(
@@ -226,10 +232,26 @@ fun CalendarEvent.toTimelinePin(
                 }
             }
         }
-        // No Remove action: a calendar pin marked deleted locally is re-created by the
-        // next PhoneCalendarSyncer pass because the event still exists on the phone. Until
-        // we have a dismissal-record that survives across syncs, a Remove button here
-        // would be a no-op from the user's perspective.
+        // Move and Delete change the event in the phone's calendar. No Remove action, which would
+        // delete only the pin: the next PhoneCalendarSyncer pass re-creates that while the event
+        // exists.
+        if (supportsRsvpActions && canModify) {
+            // When someone else's event takes place isn't ours to change
+            val self = attendees.find { it.isCurrentUser }
+            if (attendees.isEmpty() || self?.isOrganizer == true) {
+                // Firmware that knows DisplayTime lets the user pick any day, and a time if it is 1.
+                // Other firmware offers to postpone the event.
+                action(TimelineItem.Action.Type.Postpone, CalendarPinInternalType.MOVE) {
+                    attributes {
+                        title { DefaultTitles.MOVE }
+                        uByte(TimelineAttribute.DisplayTime) { if (allDay) 0u else 1u }
+                    }
+                }
+            }
+            action(TimelineItem.Action.Type.Generic, CalendarPinInternalType.DELETE) {
+                attributes { title { DefaultTitles.DELETE } }
+            }
+        }
     }
 }
 

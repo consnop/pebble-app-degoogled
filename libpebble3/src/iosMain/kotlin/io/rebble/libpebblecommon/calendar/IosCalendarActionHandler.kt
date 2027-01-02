@@ -4,6 +4,7 @@ import co.touchlab.kermit.Logger
 import io.rebble.libpebblecommon.database.entity.BaseAction
 import io.rebble.libpebblecommon.database.entity.TimelinePin
 import io.rebble.libpebblecommon.packets.blobdb.TimelineIcon
+import io.rebble.libpebblecommon.packets.blobdb.TimelineItem
 import io.rebble.libpebblecommon.services.blobdb.TimelineActionResult
 
 /**
@@ -14,7 +15,11 @@ import io.rebble.libpebblecommon.services.blobdb.TimelineActionResult
 class IosCalendarActionHandler : PlatformCalendarActionHandler {
     private val logger = Logger.withTag("IosCalendarActionHandler")
 
-    override suspend fun invoke(pin: TimelinePin, action: BaseAction): TimelineActionResult {
+    override suspend fun invoke(
+        pin: TimelinePin,
+        action: BaseAction,
+        attributes: List<TimelineItem.Attribute>,
+    ): TimelineActionResult {
         logger.w { "Unsupported action: $action" }
         return TimelineActionResult(
             success = false,

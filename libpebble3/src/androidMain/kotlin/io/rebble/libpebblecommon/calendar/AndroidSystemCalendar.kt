@@ -49,7 +49,8 @@ private val instanceProjection = arrayOf(
     CalendarContract.Instances.AVAILABILITY,
     CalendarContract.Instances.STATUS,
     CalendarContract.Instances.RRULE,
-    CalendarContract.Instances.RDATE
+    CalendarContract.Instances.RDATE,
+    CalendarContract.Instances.CALENDAR_ACCESS_LEVEL,
 )
 
 private val eventUri: Uri = CalendarContract.Events.CONTENT_URI
@@ -156,6 +157,10 @@ private fun resolveCalendarInstance(
         cursor.getNullableColumnIndex(CalendarContract.Instances.ORIGINAL_SYNC_ID)
             ?.let { cursor.getString(it) }
 
+    val accessLevel =
+        cursor.getNullableColumnIndex(CalendarContract.Instances.CALENDAR_ACCESS_LEVEL)
+            ?.let { cursor.getInt(it) } ?: CalendarContract.Calendars.CAL_ACCESS_NONE
+
     // TODO add real recurrence parsing
     // https://android.googlesource.com/platform/packages/providers/CalendarProvider/+/8d2ed3bf1ef3525c3a6eb17b57f07b0af35ef4d0/src/com/android/providers/calendar/CalendarProvider2.java#1478
     val recurs =
@@ -184,7 +189,8 @@ private fun resolveCalendarInstance(
             CalendarContract.Instances.STATUS_TENTATIVE -> CalendarEvent.Status.Tentative
             else -> CalendarEvent.Status.None
         },
-        baseEventId = eventId.toString()
+        baseEventId = eventId.toString(),
+        canModify = accessLevel >= CalendarContract.Calendars.CAL_ACCESS_CONTRIBUTOR,
     )
 }
 
