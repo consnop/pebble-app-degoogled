@@ -43,6 +43,7 @@ import com.anopticlabs.gravel.app.ringClientModule
 import com.anopticlabs.gravel.app.textModelsModule
 import com.anopticlabs.gravel.network.AndroidUnmeteredWifi
 import com.anopticlabs.gravel.tasks.TasksTimeline
+import com.anopticlabs.gravel.events.newEventModule
 import com.anopticlabs.gravel.tasks.tasksRemoteModule
 import com.anopticlabs.gravel.transcription.adoptUnboundServerToken
 import com.anopticlabs.gravel.transcription.settleServerOnMobileData
@@ -132,6 +133,7 @@ class MainApplication : Application(), SingletonImageLoader.Factory, Configurati
                 notebookWatchAppModule,
                 cameraRemoteModule,
                 tasksRemoteModule,
+                newEventModule,
                 ringClientModule,
                 textModelsModule,
             )
