@@ -1,0 +1,1424 @@
+From e3b8131712da245a73765d94c297982dd87be983 Mon Sep 17 00:00:00 2001
+From: consnop <consnop@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 13:14:52 +0100
+Subject: [PATCH 15/15] Edit calendar events from the timeline: start and end,
+ days, title, place, reminder
+
+Repeating events ask whether to change only one occurrence or all of them.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../calendar/AndroidCalendarActionHandler.kt  | 119 +-------
+ .../calendar/AndroidCalendarEventStore.kt     | 195 ++++++++++++
+ .../calendar/CalendarEditor.kt                | 219 ++++++++++++++
+ .../libpebblecommon/calendar/CalendarEvent.kt |  38 ++-
+ .../libpebblecommon/calendar/CalendarMove.kt  |  20 --
+ .../calendar/CalendarRecurrence.kt            |  79 +++++
+ .../calendar/PlatformCalendarActionHandler.kt |   3 +
+ .../libpebblecommon/calendar/SecondPress.kt   |  21 --
+ .../timeline/TimelineActionManager.kt         |  25 +-
+ .../database/entity/TimelineItemDsl.kt        |   4 +
+ .../packets/blobdb/Timeline.kt                |  24 +-
+ .../services/blobdb/TimelineService.kt        |  46 ++-
+ .../calendar/CalendarChangeTest.kt            | 281 ++++++++++++++----
+ .../calendar/IosCalendarActionHandler.kt      |  14 +-
+ 14 files changed, 855 insertions(+), 233 deletions(-)
+ create mode 100644 libpebble3/src/androidMain/kotlin/io/rebble/libpebblecommon/calendar/AndroidCalendarEventStore.kt
+ create mode 100644 libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/CalendarEditor.kt
+ delete mode 100644 libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/CalendarMove.kt
+ create mode 100644 libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/CalendarRecurrence.kt
+ delete mode 100644 libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/SecondPress.kt
+
+diff --git a/libpebble3/src/androidMain/kotlin/io/rebble/libpebblecommon/calendar/AndroidCalendarActionHandler.kt b/libpebble3/src/androidMain/kotlin/io/rebble/libpebblecommon/calendar/AndroidCalendarActionHandler.kt
+index 66828dc92..184a0d4f1 100644
+--- a/libpebble3/src/androidMain/kotlin/io/rebble/libpebblecommon/calendar/AndroidCalendarActionHandler.kt
++++ b/libpebble3/src/androidMain/kotlin/io/rebble/libpebblecommon/calendar/AndroidCalendarActionHandler.kt
+@@ -10,13 +10,13 @@ import io.rebble.libpebblecommon.database.entity.TimelinePin
+ import io.rebble.libpebblecommon.packets.blobdb.TimelineIcon
+ import io.rebble.libpebblecommon.packets.blobdb.TimelineItem
+ import io.rebble.libpebblecommon.services.blobdb.TimelineActionResult
+-import kotlinx.datetime.TimeZone
++import kotlin.time.Instant
+ 
+ class AndroidCalendarActionHandler(
+     private val contentResolver: ContentResolver,
+ ) : PlatformCalendarActionHandler {
+     private val logger = Logger.withTag("AndroidCalendarActionHandler")
+-    private val deletePress = SecondPress()
++    private val editor = CalendarEditor(AndroidCalendarEventStore(contentResolver))
+ 
+     override suspend fun invoke(
+         pin: TimelinePin,
+@@ -33,26 +33,15 @@ class AndroidCalendarActionHandler(
+             CalendarPinInternalType.MAYBE -> rsvp(backing.eventId, backing.calendarId, CalendarContract.Attendees.ATTENDEE_STATUS_TENTATIVE, "Maybe")
+             CalendarPinInternalType.DECLINE -> rsvp(backing.eventId, backing.calendarId, CalendarContract.Attendees.ATTENDEE_STATUS_DECLINED, "Declined")
+             CalendarPinInternalType.CANCEL -> cancel(backing.eventId, backing.startMillis)
+-            CalendarPinInternalType.MOVE -> {
+-                val newStart = attributes.pickedStart() ?: return failed("No new time in $attributes")
+-                val allDay = TimelineItem.Flag.IS_ALL_DAY in pin.content.flags
+-                val newStartMillis = newStart.asEventStart(allDay, TimeZone.currentSystemDefault())
+-                    .toEpochMilliseconds()
+-                if (newStartMillis == backing.startMillis) {
+-                    TimelineActionResult(success = false, icon = TimelineIcon.GenericWarning, title = "Same time as before")
+-                } else {
+-                    move(backing.eventId, backing.startMillis, newStartMillis)
+-                }
+-            }
+-            CalendarPinInternalType.DELETE -> if (deletePress.isSecond(pin.itemId)) {
+-                delete(backing.eventId, backing.startMillis)
+-            } else {
+-                TimelineActionResult(success = false, icon = TimelineIcon.GenericWarning, title = "Choose Delete again to confirm")
+-            }
+-            else -> failed("Unknown calendar internal type: $internalType")
++            else -> editor.start(
++                pin, backing.eventId, Instant.fromEpochMilliseconds(backing.startMillis), action, attributes,
++            )
+         }
+     }
+ 
++    override suspend fun choose(pin: TimelinePin, actionId: UByte): TimelineActionResult =
++        editor.choose(pin.itemId, actionId)
++
+     private fun rsvp(eventId: Long, calendarId: Long, status: Int, resultTitle: String): TimelineActionResult {
+         val owner = lookupOwnerEmail(calendarId) ?: return failed("No owner email for calendar $calendarId")
+         val values = ContentValues().apply {
+@@ -76,81 +65,6 @@ class AndroidCalendarActionHandler(
+         }
+     }
+ 
+-    /** Deletes the event, or of a recurring one only the occurrence the pin is for. */
+-    private fun delete(eventId: Long, startMillis: Long): TimelineActionResult {
+-        val uri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, eventId)
+-        val deleted = try {
+-            when {
+-                // A changed occurrence: without its row the original one would come back
+-                isOccurrence(eventId) -> contentResolver.update(uri, canceled(), null, null) > 0
+-                isRecurring(eventId) -> cancelOccurrence(eventId, startMillis)
+-                else -> contentResolver.delete(uri, null, null) > 0
+-            }
+-        } catch (e: SecurityException) {
+-            logger.w(e) { "Delete denied: missing WRITE_CALENDAR?" }
+-            return failed("Permission denied")
+-        }
+-        return if (deleted) {
+-            TimelineActionResult(success = true, icon = TimelineIcon.ResultDeleted, title = "Deleted")
+-        } else {
+-            failed("Failed to delete event $eventId")
+-        }
+-    }
+-
+-    /** Moves the event, or of a recurring one only the occurrence the pin is for. It stays as long. */
+-    private fun move(eventId: Long, startMillis: Long, newStartMillis: Long): TimelineActionResult {
+-        val moved = try {
+-            if (!isOccurrence(eventId) && isRecurring(eventId)) {
+-                val uri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_EXCEPTION_URI, eventId)
+-                // The provider works out the end: it doesn't take one here
+-                val values = ContentValues().apply {
+-                    put(CalendarContract.Events.ORIGINAL_INSTANCE_TIME, startMillis)
+-                    put(CalendarContract.Events.DTSTART, newStartMillis)
+-                }
+-                contentResolver.insert(uri, values) != null
+-            } else {
+-                moveSingle(eventId, newStartMillis - startMillis)
+-            }
+-        } catch (e: SecurityException) {
+-            logger.w(e) { "Move denied: missing WRITE_CALENDAR?" }
+-            return failed("Permission denied")
+-        }
+-        return if (moved) {
+-            TimelineActionResult(success = true, icon = TimelineIcon.GenericConfirmation, title = "Moved")
+-        } else {
+-            failed("Failed to move event $eventId")
+-        }
+-    }
+-
+-    private fun moveSingle(eventId: Long, byMillis: Long): Boolean {
+-        val uri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, eventId)
+-        val values = ContentValues()
+-        contentResolver.query(
+-            uri,
+-            arrayOf(CalendarContract.Events.DTSTART, CalendarContract.Events.DTEND),
+-            null, null, null,
+-        )?.use { c ->
+-            if (c.moveToFirst()) {
+-                values.put(CalendarContract.Events.DTSTART, c.getLong(0) + byMillis)
+-                // Without an end it has a duration, which stays
+-                if (!c.isNull(1)) values.put(CalendarContract.Events.DTEND, c.getLong(1) + byMillis)
+-            }
+-        }
+-        return values.size() > 0 && contentResolver.update(uri, values, null, null) > 0
+-    }
+-
+-    private fun canceled() = ContentValues().apply {
+-        put(CalendarContract.Events.STATUS, CalendarContract.Events.STATUS_CANCELED)
+-    }
+-
+-    private fun cancelOccurrence(eventId: Long, startMillis: Long): Boolean {
+-        val uri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_EXCEPTION_URI, eventId)
+-        val values = canceled().apply {
+-            put(CalendarContract.Events.ORIGINAL_INSTANCE_TIME, startMillis)
+-        }
+-        return contentResolver.insert(uri, values) != null
+-    }
+-
+     private fun cancel(eventId: Long, startMillis: Long): TimelineActionResult {
+         val recurring = isRecurring(eventId)
+         val rows = try {
+@@ -207,21 +121,6 @@ class AndroidCalendarActionHandler(
+         return false
+     }
+ 
+-    /** Whether this is a single occurrence of a recurring event, changed and so with a row of its own. */
+-    private fun isOccurrence(eventId: Long): Boolean {
+-        val uri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, eventId)
+-        contentResolver.query(
+-            uri,
+-            arrayOf(CalendarContract.Events.ORIGINAL_ID, CalendarContract.Events.ORIGINAL_SYNC_ID),
+-            null, null, null,
+-        )?.use { c ->
+-            if (c.moveToFirst()) {
+-                return !c.getString(0).isNullOrEmpty() || !c.getString(1).isNullOrEmpty()
+-            }
+-        }
+-        return false
+-    }
+-
+     private fun failed(reason: String): TimelineActionResult {
+         logger.w { reason }
+         return TimelineActionResult(success = false, icon = TimelineIcon.ResultFailed, title = "Failed")
+@@ -235,7 +134,7 @@ class AndroidCalendarActionHandler(
+         if (parts.size != 3) return null
+         val calendarId = parts[0].toLongOrNull() ?: return null
+         val eventId = parts[1].toLongOrNull() ?: return null
+-        val startMillis = kotlin.time.Instant.parse(parts[2]).toEpochMilliseconds()
++        val startMillis = Instant.parse(parts[2]).toEpochMilliseconds()
+         return ParsedBackingId(calendarId, eventId, startMillis)
+     }
+ }
+diff --git a/libpebble3/src/androidMain/kotlin/io/rebble/libpebblecommon/calendar/AndroidCalendarEventStore.kt b/libpebble3/src/androidMain/kotlin/io/rebble/libpebblecommon/calendar/AndroidCalendarEventStore.kt
+new file mode 100644
+index 000000000..911595856
+--- /dev/null
++++ b/libpebble3/src/androidMain/kotlin/io/rebble/libpebblecommon/calendar/AndroidCalendarEventStore.kt
+@@ -0,0 +1,195 @@
++package io.rebble.libpebblecommon.calendar
++
++import android.content.ContentProviderOperation
++import android.content.ContentResolver
++import android.content.ContentUris
++import android.content.ContentValues
++import android.content.OperationApplicationException
++import android.database.Cursor
++import android.net.Uri
++import android.os.RemoteException
++import android.provider.CalendarContract
++import android.provider.CalendarContract.Events
++import android.provider.CalendarContract.Reminders
++import co.touchlab.kermit.Logger
++import kotlinx.datetime.IllegalTimeZoneException
++import kotlinx.datetime.TimeZone
++import kotlin.time.Instant
++
++internal class AndroidCalendarEventStore(
++    private val contentResolver: ContentResolver,
++) : CalendarEventStore {
++    private val logger = Logger.withTag("AndroidCalendarEventStore")
++
++    override fun recurrence(eventId: Long): CalendarRecurrence? = query(eventId) {
++        val seriesId = text(Events.ORIGINAL_ID)?.toLongOrNull()
++        when {
++            seriesId != null -> query(seriesId) { toRecurrence() } ?: CalendarRecurrence(null, TimeZone.UTC)
++            // An occurrence of which we can't tell the series
++            text(Events.ORIGINAL_SYNC_ID) != null -> CalendarRecurrence(null, TimeZone.UTC)
++            text(Events.RRULE) != null || text(Events.RDATE) != null -> toRecurrence()
++            else -> null
++        }
++    }
++
++    private fun Cursor.toRecurrence() = CalendarRecurrence(text(Events.RRULE), timeZone())
++
++    private fun Cursor.timeZone(): TimeZone {
++        val name = text(Events.EVENT_TIMEZONE)
++        if (long(Events.ALL_DAY) == 1L || name == null) return TimeZone.UTC
++        return try {
++            TimeZone.of(name)
++        } catch (e: IllegalTimeZoneException) {
++            TimeZone.currentSystemDefault()
++        }
++    }
++
++    override fun reminders(eventId: Long): List<Int> = buildList {
++        contentResolver.query(
++            Reminders.CONTENT_URI, arrayOf(Reminders.MINUTES),
++            "${Reminders.EVENT_ID} = ?", arrayOf(eventId.toString()), null,
++        )?.use { while (it.moveToNext()) add(it.getInt(0)) }
++    }
++
++    override fun edit(eventId: Long, occurrence: Instant?, edit: CalendarEdit): Boolean = try {
++        if (occurrence == null) editAll(eventId, edit) else editOccurrence(eventId, occurrence, edit)
++    } catch (e: SecurityException) {
++        logger.w(e) { "Edit denied: missing WRITE_CALENDAR?" }
++        false
++    } catch (e: IllegalArgumentException) {
++        logger.w(e) { "The calendar didn't take the edit" }
++        false
++    } catch (e: OperationApplicationException) {
++        logger.w(e) { "The calendar didn't take the edit" }
++        false
++    } catch (e: RemoteException) {
++        logger.w(e) { "No calendar" }
++        false
++    }
++
++    private fun editOccurrence(eventId: Long, occurrence: Instant, edit: CalendarEdit): Boolean {
++        val isSeries = query(eventId) { text(Events.ORIGINAL_ID) == null && text(Events.ORIGINAL_SYNC_ID) == null }
++            ?: return false
++        // A changed occurrence already has an event of its own
++        if (!isSeries) return editEvent(eventId, edit, isOccurrence = true)
++        val exception = ContentValues().apply {
++            put(Events.ORIGINAL_INSTANCE_TIME, occurrence.toEpochMilliseconds())
++            if (edit == CalendarEdit.Delete) put(Events.STATUS, Events.STATUS_CANCELED)
++        }
++        // Copies the series into an event for this occurrence
++        val uri = contentResolver.insert(
++            ContentUris.withAppendedId(Events.CONTENT_EXCEPTION_URI, eventId), exception,
++        ) ?: return false
++        return edit == CalendarEdit.Delete || editEvent(ContentUris.parseId(uri), edit, isOccurrence = true)
++    }
++
++    private fun editAll(eventId: Long, edit: CalendarEdit): Boolean {
++        val (seriesId, isSeries) = query(eventId) {
++            text(Events.ORIGINAL_ID)?.toLongOrNull().let { it ?: eventId } to
++                (text(Events.RRULE) != null || text(Events.RDATE) != null)
++        } ?: return false
++        return when {
++            seriesId != eventId -> {
++                // An occurrence that was changed before: it doesn't follow its series
++                editSeries(seriesId, edit) && (editEvent(eventId, edit, isOccurrence = true) || edit == CalendarEdit.Delete)
++            }
++            isSeries -> editSeries(eventId, edit)
++            else -> editEvent(eventId, edit, isOccurrence = false)
++        }
++    }
++
++    /** Changes an event that doesn't repeat itself. */
++    private fun editEvent(id: Long, edit: CalendarEdit, isOccurrence: Boolean): Boolean = when (edit) {
++        is CalendarEdit.Times -> update(id) {
++            put(Events.DTSTART, edit.start.toEpochMilliseconds())
++            put(Events.DTEND, edit.end.toEpochMilliseconds())
++            putNull(Events.DURATION)
++        }
++        CalendarEdit.Delete ->
++            // Without the event of an occurrence, the original one would come back
++            if (isOccurrence) update(id) { put(Events.STATUS, Events.STATUS_CANCELED) } else delete(id)
++        else -> editDetails(id, edit)
++    }
++
++    private fun editSeries(id: Long, edit: CalendarEdit): Boolean = when (edit) {
++        is CalendarEdit.Times -> moveSeries(id, edit)
++        CalendarEdit.Delete -> delete(id)
++        else -> editDetails(id, edit)
++    }
++
++    private fun editDetails(id: Long, edit: CalendarEdit): Boolean = when (edit) {
++        is CalendarEdit.Title -> update(id) { put(Events.TITLE, edit.text) }
++        is CalendarEdit.Place -> update(id) { put(Events.EVENT_LOCATION, edit.text) }
++        is CalendarEdit.Reminder -> {
++            contentResolver.delete(Reminders.CONTENT_URI, "${Reminders.EVENT_ID} = ?", arrayOf(id.toString()))
++            edit.minutesBefore == null || contentResolver.insert(
++                Reminders.CONTENT_URI,
++                ContentValues().apply {
++                    put(Reminders.EVENT_ID, id)
++                    put(Reminders.MINUTES, edit.minutesBefore)
++                    put(Reminders.METHOD, Reminders.METHOD_ALERT)
++                },
++            ) != null
++        }
++        is CalendarEdit.Times, CalendarEdit.Delete -> false
++    }
++
++    private fun moveSeries(id: Long, edit: CalendarEdit.Times): Boolean {
++        val length = edit.end - edit.start
++        val (shift, timeZone, values) = query(id) {
++            val timeZone = timeZone()
++            val shift = WallClockShift.between(edit.oldStart, edit.start, timeZone)
++            val rule = text(Events.RRULE)?.let { shiftRecurrenceRule(it, shift) ?: return false }
++            val start = shift.applyTo(Instant.fromEpochMilliseconds(long(Events.DTSTART)), timeZone)
++            Triple(shift, timeZone, ContentValues().apply {
++                put(Events.DTSTART, start.toEpochMilliseconds())
++                // A repeating event has a duration in place of an end
++                put(Events.DURATION, if (edit.allDay) "P${length.inWholeDays}D" else "P${length.inWholeSeconds}S")
++                putNull(Events.DTEND)
++                rule?.let { put(Events.RRULE, it) }
++                for (dates in listOf(Events.RDATE, Events.EXDATE)) {
++                    text(dates)?.let { put(dates, it.shiftDates(shift)) }
++                }
++            })
++        } ?: return false
++        // The changed and deleted occurrences are told by the start they had. They come first: the calendar
++        // works out all occurrences again when the series changes.
++        val operations = ArrayList<ContentProviderOperation>()
++        contentResolver.query(
++            Events.CONTENT_URI, arrayOf(Events._ID, Events.ORIGINAL_INSTANCE_TIME),
++            "${Events.ORIGINAL_ID} = ? AND ${Events.DELETED} = 0", arrayOf(id.toString()), null,
++        )?.use {
++            while (it.moveToNext()) {
++                val start = shift.applyTo(Instant.fromEpochMilliseconds(it.getLong(1)), timeZone)
++                operations += ContentProviderOperation.newUpdate(uri(it.getLong(0)))
++                    .withValue(Events.ORIGINAL_INSTANCE_TIME, start.toEpochMilliseconds()).build()
++            }
++        }
++        operations += ContentProviderOperation.newUpdate(uri(id)).withValues(values).withExpectedCount(1).build()
++        contentResolver.applyBatch(CalendarContract.AUTHORITY, operations)
++        return true
++    }
++
++    private fun uri(id: Long): Uri = ContentUris.withAppendedId(Events.CONTENT_URI, id)
++
++    private fun update(id: Long, values: ContentValues.() -> Unit): Boolean =
++        contentResolver.update(uri(id), ContentValues().apply(values), null, null) > 0
++
++    private fun delete(id: Long): Boolean = contentResolver.delete(uri(id), null, null) > 0
++
++    private inline fun <T> query(id: Long, read: Cursor.() -> T): T? =
++        contentResolver.query(uri(id), COLUMNS, null, null, null)
++            ?.use { if (it.moveToFirst()) it.read() else null }
++
++    private fun Cursor.text(column: String): String? =
++        getString(COLUMNS.indexOf(column))?.takeIf { it.isNotEmpty() }
++
++    private fun Cursor.long(column: String): Long = getLong(COLUMNS.indexOf(column))
++
++    private companion object {
++        val COLUMNS = arrayOf(
++            Events.ORIGINAL_ID, Events.ORIGINAL_SYNC_ID, Events.RRULE, Events.RDATE, Events.EXDATE,
++            Events.EVENT_TIMEZONE, Events.ALL_DAY, Events.DTSTART,
++        )
++    }
++}
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/CalendarEditor.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/CalendarEditor.kt
+new file mode 100644
+index 000000000..034b28979
+--- /dev/null
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/CalendarEditor.kt
+@@ -0,0 +1,219 @@
++package io.rebble.libpebblecommon.calendar
++
++import io.rebble.libpebblecommon.database.entity.BaseAction
++import io.rebble.libpebblecommon.database.entity.BaseAttribute
++import io.rebble.libpebblecommon.database.entity.TimelinePin
++import io.rebble.libpebblecommon.packets.blobdb.TimelineAttribute
++import io.rebble.libpebblecommon.packets.blobdb.TimelineIcon
++import io.rebble.libpebblecommon.packets.blobdb.TimelineItem
++import io.rebble.libpebblecommon.services.blobdb.TimelineActionQuestion
++import io.rebble.libpebblecommon.services.blobdb.TimelineActionResult
++import kotlinx.datetime.TimeZone
++import kotlinx.datetime.atStartOfDayIn
++import kotlinx.datetime.toLocalDateTime
++import kotlin.time.Duration.Companion.days
++import kotlin.time.Duration.Companion.minutes
++import kotlin.time.Instant
++import kotlin.uuid.Uuid
++
++/** A change to an event in the phone's calendar. */
++sealed class CalendarEdit {
++    /** New times, of an all-day event midnight UTC of its first day and of the day after its last. */
++    data class Times(
++        val oldStart: Instant,
++        val start: Instant,
++        val end: Instant,
++        val allDay: Boolean,
++    ) : CalendarEdit()
++
++    data class Title(val text: String) : CalendarEdit()
++    data class Place(val text: String) : CalendarEdit()
++
++    /** One reminder, or none, in place of those there are. */
++    data class Reminder(val minutesBefore: Int?) : CalendarEdit()
++    data object Delete : CalendarEdit()
++}
++
++/** The rule of a repeating event, and the time zone it repeats in. */
++data class CalendarRecurrence(val rule: String?, val timeZone: TimeZone)
++
++interface CalendarEventStore {
++    /** How the event repeats that it is or that it is an occurrence of, or null if it doesn't. */
++    fun recurrence(eventId: Long): CalendarRecurrence?
++
++    fun reminders(eventId: Long): List<Int>
++
++    /**
++     * @param occurrence the start of the only occurrence to change, or null for the whole event
++     * @return false if that wasn't possible
++     */
++    fun edit(eventId: Long, occurrence: Instant?, edit: CalendarEdit): Boolean
++}
++
++/**
++ * Carries out the actions of a calendar pin that change the event, asking on the watch for what is
++ * still open: which reminder, and which occurrences of a repeating event.
++ */
++internal class CalendarEditor(
++    private val store: CalendarEventStore,
++    private val timeZone: () -> TimeZone = { TimeZone.currentSystemDefault() },
++) {
++    private class Choice(val title: String, val subtitle: String? = null, val next: () -> TimelineActionResult)
++
++    private var open: Pair<Uuid, List<Choice>>? = null
++
++    fun start(
++        pin: TimelinePin,
++        eventId: Long,
++        occurrence: Instant,
++        action: BaseAction,
++        attributes: List<TimelineItem.Attribute>,
++    ): TimelineActionResult {
++        open = null
++        val target = Target(pin.itemId, eventId, occurrence)
++        return when (action.internalType) {
++            CalendarPinInternalType.MOVE -> move(target, pin, action, attributes)
++            CalendarPinInternalType.RENAME -> text(attributes)?.let { which(target, CalendarEdit.Title(it)) }
++                ?: failed("No text")
++            CalendarPinInternalType.PLACE -> text(attributes)?.let { which(target, CalendarEdit.Place(it)) }
++                ?: failed("No text")
++            CalendarPinInternalType.REMINDER -> reminder(target, TimelineItem.Flag.IS_ALL_DAY in pin.content.flags)
++            CalendarPinInternalType.DELETE -> which(target, CalendarEdit.Delete)
++            else -> failed("Unknown action")
++        }
++    }
++
++    /** The answer to the last question. */
++    fun choose(itemId: Uuid, actionId: UByte): TimelineActionResult {
++        val choice = open?.takeIf { it.first == itemId }?.second
++            ?.getOrNull(actionId.toInt() - TimelineActionQuestion.FIRST_ID)
++        open = null
++        return choice?.next?.invoke() ?: failed("Please try again")
++    }
++
++    private class Target(val itemId: Uuid, val eventId: Long, val occurrence: Instant)
++
++    private fun ask(target: Target, title: String, choices: List<Choice>): TimelineActionResult {
++        open = target.itemId to choices
++        return TimelineActionQuestion(title, choices.map { it.title to it.subtitle })
++    }
++
++    private fun move(
++        target: Target,
++        pin: TimelinePin,
++        action: BaseAction,
++        attributes: List<TimelineItem.Attribute>,
++    ): TimelineActionResult {
++        val picked = attributes.pickedTimes()
++        if (picked.isEmpty()) return failed("No new time")
++        val allDay = TimelineItem.Flag.IS_ALL_DAY in pin.content.flags
++        // The watch sends midnight of its time zone for an all-day event, and of the last day, not the next
++        val startOfDay = { time: Instant -> time.toLocalDateTime(timeZone()).date.atStartOfDayIn(TimeZone.UTC) }
++        val oldEnd = action.attributes.filterIsInstance<BaseAttribute.UIntAttribute>()
++            .firstOrNull { it.attribute == TimelineAttribute.Timestamp }
++            ?.let { Instant.fromEpochSeconds(it.value.toLong()) + if (allDay) 1.days else 0.days }
++            ?: return failed("No end")
++        val start = if (allDay) startOfDay(picked[0]) else picked[0]
++        val end = when {
++            picked.size < 2 -> start + (oldEnd - target.occurrence)
++            allDay -> startOfDay(picked[1]) + 1.days
++            else -> picked[1]
++        }
++        // The watch only knows seconds and sets them to 0
++        val sameStart = (start - target.occurrence).absoluteValue < 1.minutes
++        return when {
++            end < start || (allDay && end == start) -> failed("Ends before it starts")
++            sameStart && (end - oldEnd).absoluteValue < 1.minutes -> failed("Same time as before")
++            else -> which(target, CalendarEdit.Times(target.occurrence, start, end, allDay))
++        }
++    }
++
++    private fun reminder(target: Target, allDay: Boolean): TimelineActionResult {
++        val now = store.reminders(target.eventId)
++        val options = if (allDay) ALL_DAY_REMINDERS else REMINDERS
++        val choices = options.map { (minutes, title) ->
++            val isSet = if (minutes == null) now.isEmpty() else minutes in now
++            Choice(title, if (isSet) "Now" else null) { which(target, CalendarEdit.Reminder(minutes)) }
++        }
++        return ask(target, "Remind me", choices)
++    }
++
++    private fun which(target: Target, edit: CalendarEdit): TimelineActionResult {
++        val onlyThisOne = Choice("Only this one") { apply(target, edit, all = false) }
++        val all = Choice("All of them") { apply(target, edit, all = true) }
++        val keep = Choice("Keep") {
++            TimelineActionResult(success = true, icon = TimelineIcon.ResultDismissed, title = "Not deleted")
++        }
++        val recurrence = store.recurrence(target.eventId)
++        return when {
++            recurrence == null && edit == CalendarEdit.Delete ->
++                ask(target, "Delete this event?", listOf(Choice("Delete") { apply(target, edit, all = true) }, keep))
++            recurrence == null -> apply(target, edit, all = true)
++            edit == CalendarEdit.Delete -> ask(target, "Delete which?", listOf(onlyThisOne, all, keep))
++            edit is CalendarEdit.Times && !canMoveAll(recurrence, edit) ->
++                ask(target, "This event repeats", listOf(onlyThisOne))
++            else -> ask(target, "This event repeats", listOf(onlyThisOne, all))
++        }
++    }
++
++    private fun canMoveAll(recurrence: CalendarRecurrence, edit: CalendarEdit.Times): Boolean {
++        val shift = WallClockShift.between(edit.oldStart, edit.start, recurrence.timeZone)
++        return recurrence.rule?.let { shiftRecurrenceRule(it, shift) } != null
++    }
++
++    private fun apply(target: Target, edit: CalendarEdit, all: Boolean): TimelineActionResult {
++        if (!store.edit(target.eventId, if (all) null else target.occurrence, edit)) return failed("Failed")
++        return if (edit == CalendarEdit.Delete) {
++            TimelineActionResult(success = true, icon = TimelineIcon.ResultDeleted, title = "Deleted", removesPin = true)
++        } else {
++            // A pin is of one start: at another one, the next sync makes a new pin
++            val moved = edit is CalendarEdit.Times && edit.start != edit.oldStart
++            TimelineActionResult(success = true, icon = TimelineIcon.GenericConfirmation, title = "Changed", removesPin = moved)
++        }
++    }
++
++    private fun failed(reason: String) =
++        TimelineActionResult(success = false, icon = TimelineIcon.ResultFailed, title = reason)
++
++    private fun text(attributes: List<TimelineItem.Attribute>): String? =
++        attributes.firstOrNull { it.attributeId.get() == TimelineAttribute.Title.id }
++            ?.content?.get()?.toByteArray()?.decodeToString()
++            // Dictation ends with a full stop
++            ?.trim { it.isWhitespace() || it == '\u0000' }?.removeSuffix(".")?.takeIf { it.isNotBlank() }
++
++    private companion object {
++        const val HOUR = 60
++        const val DAY = 24 * HOUR
++        val REMINDERS = listOf(
++            0 to "At the start",
++            5 to "5 minutes before",
++            10 to "10 minutes before",
++            15 to "15 minutes before",
++            30 to "30 minutes before",
++            HOUR to "1 hour before",
++            2 * HOUR to "2 hours before",
++            DAY to "1 day before",
++            7 * DAY to "1 week before",
++            null to "Never",
++        )
++
++        // Before midnight, when the day starts
++        val ALL_DAY_REMINDERS = listOf(
++            6 * HOUR to "The day before, 18:00",
++            15 * HOUR to "The day before, 9:00",
++            DAY + 15 * HOUR to "2 days before, 9:00",
++            6 * DAY + 15 * HOUR to "1 week before, 9:00",
++            null to "Never",
++        )
++    }
++}
++
++/** The start and maybe the end picked on the watch: Timestamp attributes, in little-endian seconds. */
++internal fun List<TimelineItem.Attribute>.pickedTimes(): List<Instant> =
++    filter { it.attributeId.get() == TimelineAttribute.Timestamp.id }
++        .map { it.content.get() }
++        .filter { it.size == 4 }
++        .map { content ->
++            val seconds = content.foldIndexed(0L) { i, sum, byte -> sum or (byte.toLong() shl (8 * i)) }
++            Instant.fromEpochSeconds(seconds)
++        }
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/CalendarEvent.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/CalendarEvent.kt
+index e70995838..87ef956bc 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/CalendarEvent.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/CalendarEvent.kt
+@@ -17,6 +17,7 @@ import kotlinx.datetime.TimeZone
+ import kotlinx.datetime.toInstant
+ import kotlinx.datetime.toLocalDateTime
+ import kotlin.time.Duration
++import kotlin.time.Duration.Companion.days
+ import kotlin.uuid.Uuid
+ 
+ data class CalendarEvent(
+@@ -113,6 +114,9 @@ object CalendarPinInternalType {
+     const val DECLINE = "calendar_decline"
+     const val CANCEL = "calendar_cancel"
+     const val MOVE = "calendar_move"
++    const val RENAME = "calendar_rename"
++    const val PLACE = "calendar_place"
++    const val REMINDER = "calendar_reminder"
+     const val DELETE = "calendar_delete"
+ }
+ 
+@@ -123,7 +127,10 @@ private object DefaultTitles {
+     const val MAYBE = "Maybe"
+     const val DECLINE = "Decline"
+     const val CANCEL = "Cancel"
+-    const val MOVE = "Move"
++    const val MOVE = "Change time"
++    const val RENAME = "Rename"
++    const val PLACE = "Change place"
++    const val REMINDER = "Reminder"
+     const val DELETE = "Delete"
+ }
+ 
+@@ -232,22 +239,38 @@ fun CalendarEvent.toTimelinePin(
+                 }
+             }
+         }
+-        // Move and Delete change the event in the phone's calendar. No Remove action, which would
+-        // delete only the pin: the next PhoneCalendarSyncer pass re-creates that while the event
+-        // exists.
++        // These change the event in the phone's calendar. No Remove action, which would delete only
++        // the pin: the next PhoneCalendarSyncer pass re-creates that while the event exists.
+         if (supportsRsvpActions && canModify) {
+-            // When someone else's event takes place isn't ours to change
++            // What someone else's event is, and when and where, isn't ours to change
+             val self = attendees.find { it.isCurrentUser }
+             if (attendees.isEmpty() || self?.isOrganizer == true) {
+-                // Firmware that knows DisplayTime lets the user pick any day, and a time if it is 1.
++                // Firmware that knows DisplayTime lets the user pick any days, and times if it is 1.
+                 // Other firmware offers to postpone the event.
+                 action(TimelineItem.Action.Type.Postpone, CalendarPinInternalType.MOVE) {
+                     attributes {
+                         title { DefaultTitles.MOVE }
+                         uByte(TimelineAttribute.DisplayTime) { if (allDay) 0u else 1u }
++                        // Of an all-day event midnight UTC of the last day, not of the next
++                        timestamp { if (allDay) maxOf(startTime, endTime - 1.days) else endTime }
++                    }
++                }
++                action(TimelineItem.Action.Type.Response, CalendarPinInternalType.RENAME) {
++                    attributes {
++                        title { DefaultTitles.RENAME }
++                        uByte(TimelineAttribute.EmojiSupported) { ONLY_DICTATION }
++                    }
++                }
++                action(TimelineItem.Action.Type.Response, CalendarPinInternalType.PLACE) {
++                    attributes {
++                        title { DefaultTitles.PLACE }
++                        uByte(TimelineAttribute.EmojiSupported) { ONLY_DICTATION }
+                     }
+                 }
+             }
++            action(TimelineItem.Action.Type.Generic, CalendarPinInternalType.REMINDER) {
++                attributes { title { DefaultTitles.REMINDER } }
++            }
+             action(TimelineItem.Action.Type.Generic, CalendarPinInternalType.DELETE) {
+                 attributes { title { DefaultTitles.DELETE } }
+             }
+@@ -255,6 +278,9 @@ fun CalendarEvent.toTimelinePin(
+     }
+ }
+ 
++/** Value of [TimelineAttribute.EmojiSupported]. */
++private const val ONLY_DICTATION: UByte = 2u
++
+ data class EventAttendee(
+     val name: String?,
+     val email: String?,
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/CalendarMove.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/CalendarMove.kt
+deleted file mode 100644
+index b4051dd59..000000000
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/CalendarMove.kt
++++ /dev/null
+@@ -1,20 +0,0 @@
+-package io.rebble.libpebblecommon.calendar
+-
+-import io.rebble.libpebblecommon.packets.blobdb.TimelineAttribute
+-import io.rebble.libpebblecommon.packets.blobdb.TimelineItem
+-import kotlinx.datetime.TimeZone
+-import kotlinx.datetime.atStartOfDayIn
+-import kotlinx.datetime.toLocalDateTime
+-import kotlin.time.Instant
+-
+-/** The new start the user picked on the watch: the Timestamp attribute, in little-endian seconds. */
+-internal fun List<TimelineItem.Attribute>.pickedStart(): Instant? {
+-    val content = firstOrNull { it.attributeId.get() == TimelineAttribute.Timestamp.id }?.content?.get()
+-    if (content == null || content.size != 4) return null
+-    val seconds = content.foldIndexed(0L) { i, sum, byte -> sum or (byte.toLong() shl (8 * i)) }
+-    return Instant.fromEpochSeconds(seconds)
+-}
+-
+-/** The start to store for it: all-day events start at midnight UTC of their (local) date. */
+-internal fun Instant.asEventStart(allDay: Boolean, timeZone: TimeZone): Instant =
+-    if (allDay) toLocalDateTime(timeZone).date.atStartOfDayIn(TimeZone.UTC) else this
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/CalendarRecurrence.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/CalendarRecurrence.kt
+new file mode 100644
+index 000000000..8ef8dd84f
+--- /dev/null
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/CalendarRecurrence.kt
+@@ -0,0 +1,79 @@
++package io.rebble.libpebblecommon.calendar
++
++import kotlinx.datetime.DateTimeUnit
++import kotlinx.datetime.LocalDate
++import kotlinx.datetime.LocalDateTime
++import kotlinx.datetime.LocalTime
++import kotlinx.datetime.TimeZone
++import kotlinx.datetime.daysUntil
++import kotlinx.datetime.number
++import kotlinx.datetime.plus
++import kotlinx.datetime.toInstant
++import kotlinx.datetime.toLocalDateTime
++import kotlin.time.Duration
++import kotlin.time.Instant
++
++/**
++ * How far to move a repeating event, by the clock on the wall: across a daylight saving change, the
++ * same time on another day isn't a multiple of 24 hours away.
++ */
++internal class WallClockShift(val days: Int, private val duration: Duration) {
++    fun applyTo(time: LocalDateTime): LocalDateTime =
++        (time.toInstant(TimeZone.UTC) + duration).toLocalDateTime(TimeZone.UTC)
++
++    fun applyTo(date: LocalDate): LocalDate = date.plus(days, DateTimeUnit.DAY)
++
++    fun applyTo(time: Instant, timeZone: TimeZone): Instant =
++        applyTo(time.toLocalDateTime(timeZone)).toInstant(timeZone)
++
++    companion object {
++        fun between(from: Instant, to: Instant, timeZone: TimeZone): WallClockShift {
++            val localFrom = from.toLocalDateTime(timeZone)
++            val localTo = to.toLocalDateTime(timeZone)
++            return WallClockShift(
++                days = localFrom.date.daysUntil(localTo.date),
++                duration = localTo.toInstant(TimeZone.UTC) - localFrom.toInstant(TimeZone.UTC),
++            )
++        }
++    }
++}
++
++private val DATE_OR_TIME = Regex("""(?<!\d)(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2}))?(?!\d)""")
++
++/** Moves the dates and times in an iCalendar list, such as the value of EXDATE. */
++internal fun String.shiftDates(shift: WallClockShift): String = DATE_OR_TIME.replace(this) { match ->
++    val (year, month, day, hour, minute, second) = match.destructured
++    val date = LocalDate(year.toInt(), month.toInt(), day.toInt())
++    if (hour.isEmpty()) {
++        shift.applyTo(date).basicFormat()
++    } else {
++        val time = shift.applyTo(LocalDateTime(date, LocalTime(hour.toInt(), minute.toInt(), second.toInt())))
++        "${time.date.basicFormat()}T${time.hour.padded()}${time.minute.padded()}${time.second.padded()}"
++    }
++}
++
++private fun Int.padded(length: Int = 2) = toString().padStart(length, '0')
++private fun LocalDate.basicFormat() = "${year.padded(4)}${month.number.padded()}${day.padded()}"
++
++private val WEEKDAYS = listOf("MO", "TU", "WE", "TH", "FR", "SA", "SU")
++
++/**
++ * The rule for the moved event, or null if there's no telling what it would be, such as for an event
++ * on Mondays and Thursdays of which the Monday moves to a Tuesday.
++ */
++internal fun shiftRecurrenceRule(rule: String, shift: WallClockShift): String? {
++    val parts = rule.trim().split(';').filter { it.isNotEmpty() }
++    val frequency = parts.firstOrNull { it.startsWith("FREQ=") }?.substringAfter('=')
++    val shifted = parts.map { part ->
++        val name = part.substringBefore('=')
++        val value = part.substringAfter('=')
++        when {
++            name == "UNTIL" -> "UNTIL=${value.shiftDates(shift)}"
++            shift.days == 0 || !name.startsWith("BY") -> part
++            name == "BYDAY" && frequency == "WEEKLY" && value in WEEKDAYS ->
++                "BYDAY=${WEEKDAYS[(WEEKDAYS.indexOf(value) + shift.days).mod(WEEKDAYS.size)]}"
++            else -> return null
++        }
++    }
++    return shifted.joinToString(";")
++}
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/PlatformCalendarActionHandler.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/PlatformCalendarActionHandler.kt
+index 917beab63..c1b08ade5 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/PlatformCalendarActionHandler.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/PlatformCalendarActionHandler.kt
+@@ -12,4 +12,7 @@ interface PlatformCalendarActionHandler {
+         action: BaseAction,
+         attributes: List<TimelineItem.Attribute>,
+     ): TimelineActionResult
++
++    /** The answer to a [io.rebble.libpebblecommon.services.blobdb.TimelineActionQuestion] about the pin. */
++    suspend fun choose(pin: TimelinePin, actionId: UByte): TimelineActionResult
+ }
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/SecondPress.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/SecondPress.kt
+deleted file mode 100644
+index 5d1a114e0..000000000
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/calendar/SecondPress.kt
++++ /dev/null
+@@ -1,21 +0,0 @@
+-package io.rebble.libpebblecommon.calendar
+-
+-import kotlin.time.Duration.Companion.seconds
+-import kotlin.time.TimeMark
+-import kotlin.time.TimeSource
+-import kotlin.uuid.Uuid
+-
+-/** Tells the press that confirms an action on a pin from the first one, which only asks for it. */
+-internal class SecondPress(private val timeSource: TimeSource = TimeSource.Monotonic) {
+-    private var first: Pair<Uuid, TimeMark>? = null
+-
+-    fun isSecond(itemId: Uuid): Boolean {
+-        val confirmed = first?.let { (id, until) -> id == itemId && until.hasNotPassedNow() } ?: false
+-        first = if (confirmed) null else itemId to (timeSource.markNow() + TIMEOUT)
+-        return confirmed
+-    }
+-
+-    private companion object {
+-        val TIMEOUT = 30.seconds
+-    }
+-}
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/timeline/TimelineActionManager.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/timeline/TimelineActionManager.kt
+index 966859204..611fa7503 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/timeline/TimelineActionManager.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/timeline/TimelineActionManager.kt
+@@ -3,7 +3,6 @@ package io.rebble.libpebblecommon.connection.endpointmanager.timeline
+ import co.touchlab.kermit.Logger
+ import com.anopticlabs.gravel.watchapp.InjectedWatchAppCaptures
+ import io.rebble.libpebblecommon.SystemAppIDs.CALENDAR_APP_UUID
+-import io.rebble.libpebblecommon.calendar.CalendarPinInternalType
+ import io.rebble.libpebblecommon.calendar.PlatformCalendarActionHandler
+ import io.rebble.libpebblecommon.database.dao.TimelineNotificationRealDao
+ import io.rebble.libpebblecommon.database.dao.TimelinePinRealDao
+@@ -14,6 +13,7 @@ import io.rebble.libpebblecommon.database.entity.TimelineReminder
+ import io.rebble.libpebblecommon.di.ConnectionCoroutineScope
+ import io.rebble.libpebblecommon.packets.blobdb.TimelineIcon
+ import io.rebble.libpebblecommon.packets.blobdb.TimelineItem
++import io.rebble.libpebblecommon.services.blobdb.TimelineActionQuestion
+ import io.rebble.libpebblecommon.services.blobdb.TimelineActionResult
+ import io.rebble.libpebblecommon.services.blobdb.TimelineService
+ import kotlinx.coroutines.flow.launchIn
+@@ -55,6 +55,10 @@ class TimelineActionManager(
+         pin: TimelinePin,
+         invocation: TimelineService.TimelineActionInvocation,
+     ): TimelineActionResult {
++        val isCalendarPin = pin.content.parentId == CALENDAR_APP_UUID
++        if (isCalendarPin && invocation.actionId.toInt() >= TimelineActionQuestion.FIRST_ID) {
++            return calendarActionHandler.choose(pin, invocation.actionId).also { removePinIfGone(it, pin) }
++        }
+         val action = pin.content.actions.firstOrNull { it.actionID == invocation.actionId }
+             ?: run {
+                 logger.w {
+@@ -71,21 +75,20 @@ class TimelineActionManager(
+                     title = "Removed",
+                 )
+             }
+-            pin.content.parentId == CALENDAR_APP_UUID -> calendarActionHandler(
+-                pin, action, invocation.attributes,
+-            ).also {
+-                val isGone = action.internalType == CalendarPinInternalType.DELETE ||
+-                    action.internalType == CalendarPinInternalType.MOVE
+-                if (it.success && isGone) {
+-                    // Right away, not only with the next sync, which adds a moved event's new pin
+-                    pinDao.markForDeletionWithReminders(invocation.itemId, reminderDao)
+-                }
+-            }
++            isCalendarPin -> calendarActionHandler(pin, action, invocation.attributes)
++                .also { removePinIfGone(it, pin) }
+             // Gravel: a pin of a watch app the embedder runs itself
+             else -> watchAppCaptures.onPinAction(pin, action) ?: failedResult()
+         }
+     }
+ 
++    /** Right away, not only with the next calendar sync, which adds the new pin of a moved event. */
++    private suspend fun removePinIfGone(result: TimelineActionResult, pin: TimelinePin) {
++        if (result.success && result.removesPin) {
++            pinDao.markForDeletionWithReminders(pin.itemId, reminderDao)
++        }
++    }
++
+     private suspend fun handleReminderAction(
+         reminder: TimelineReminder,
+         invocation: TimelineService.TimelineActionInvocation,
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/database/entity/TimelineItemDsl.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/database/entity/TimelineItemDsl.kt
+index 1db475b0b..88910eefa 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/database/entity/TimelineItemDsl.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/database/entity/TimelineItemDsl.kt
+@@ -132,6 +132,10 @@ class AttributesListBuilder internal constructor() {
+         attributes.add(BaseAttribute.UIntAttribute(TimelineAttribute.LastUpdated, block().epochSeconds.toUInt()))
+     }
+ 
++    fun timestamp(block: () -> Instant) {
++        attributes.add(BaseAttribute.UIntAttribute(TimelineAttribute.Timestamp, block().epochSeconds.toUInt()))
++    }
++
+     fun launchCode(block: () -> UInt) {
+         attributes.add(BaseAttribute.UIntAttribute(TimelineAttribute.LaunchCode, block()))
+     }
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/packets/blobdb/Timeline.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/packets/blobdb/Timeline.kt
+index e5be1a034..f908de4ce 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/packets/blobdb/Timeline.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/packets/blobdb/Timeline.kt
+@@ -229,7 +229,8 @@ open class TimelineAction(message: Message) : PebblePacket(endpoint) {
+ 
+     enum class Message(val value: UByte) {
+         InvokeAction(0x02u),
+-        ActionResponse(0x11u)
++        ActionResponse(0x11u),
++        ActionQuestion(0x12u)
+     }
+ 
+     class InvokeAction(
+@@ -262,6 +263,24 @@ open class TimelineAction(message: Message) : PebblePacket(endpoint) {
+         val attributes = SFixedList(m, attributes.size, attributes, ::Attribute)
+     }
+ 
++    /** Answers an action with more of them to choose from. The watch invokes the chosen one on the same item. */
++    class ActionQuestion(
++        itemID: Uuid = Uuid.NIL,
++        attributes: List<Attribute> = listOf(),
++        actions: List<TimelineItem.Action> = listOf(),
++    ) : TimelineAction(
++        Message.ActionQuestion
++    ) {
++        val itemID = SUUID(m, itemID)
++        val response = SUByte(m, 0x10u)
++        val numAttributes = SUByte(m, attributes.size.toUByte())
++        val numActions = SUByte(m, actions.size.toUByte())
++        val attributes = SFixedList(m, attributes.size, attributes, ::Attribute)
++        val actions = SFixedList(m, actions.size, actions) {
++            TimelineItem.Action(0u, TimelineItem.Action.Type.Empty, emptyList())
++        }
++    }
++
+     companion object {
+         val endpoint = ProtocolEndpoint.TIMELINE_ACTIONS
+     }
+@@ -298,6 +317,9 @@ enum class TimelineAttribute(val id: UByte, val maxLength: Int = -1) {
+     SecondaryColor(0x1Du),
+     AppName(30u, 40),
+     DisplayRecurring(0x1Fu),
++
++    /** Of a Response action: 0 = no emoji, 1 = emoji, 2 = only dictation (patched firmware). */
++    EmojiSupported(0x21u),
+     ShortSubtitle(0x24u, 64),
+     Timestamp(0x25u),
+     DisplayTime(0x26u),
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/services/blobdb/TimelineService.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/services/blobdb/TimelineService.kt
+index 3a3a451dc..1b658f651 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/services/blobdb/TimelineService.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/services/blobdb/TimelineService.kt
+@@ -2,6 +2,7 @@ package io.rebble.libpebblecommon.services.blobdb
+ 
+ import io.rebble.libpebblecommon.connection.PebbleProtocolHandler
+ import io.rebble.libpebblecommon.packets.blobdb.TimelineAction
++import io.rebble.libpebblecommon.packets.blobdb.TimelineAttribute
+ import io.rebble.libpebblecommon.packets.blobdb.TimelineIcon
+ import io.rebble.libpebblecommon.packets.blobdb.TimelineItem
+ import io.rebble.libpebblecommon.services.ProtocolService
+@@ -25,20 +26,51 @@ class TimelineService(private val protocolHandler: PebbleProtocolHandler) : Prot
+ 
+     inner class TimelineActionInvocation(val itemId: Uuid, val actionId: UByte, val attributes: List<TimelineItem.Attribute>) {
+         suspend fun respond(response: TimelineActionResult) {
+-            val responsePacket = response.toPebblePacket()
+-            responsePacket.itemID.set(itemId)
+-            protocolHandler.send(responsePacket)
++            protocolHandler.send(response.toPebblePacket(itemId))
+         }
+     }
+ }
+ 
+-class TimelineActionResult(val success: Boolean, val icon: TimelineIcon, val title: String) {
+-    fun toPebblePacket(): TimelineAction.ActionResponse = TimelineAction.ActionResponse(
+-        Uuid.NIL,
++open class TimelineActionResult(
++    val success: Boolean,
++    val icon: TimelineIcon,
++    val title: String,
++    /** Whether the item the action was invoked on is gone with it. */
++    val removesPin: Boolean = false,
++) {
++    open fun toPebblePacket(itemId: Uuid): TimelineAction = TimelineAction.ActionResponse(
++        itemId,
+         if (success) 0u else 1u,
+         listOf(
+             TimelineAttributeFactory.largeIcon(icon),
+             TimelineAttributeFactory.subtitle(title)
+         )
+     )
+-}
+\ No newline at end of file
++}
++
++/**
++ * Asks the user to choose, by title and maybe subtitle. The watch answers by invoking the action
++ * [FIRST_ID] + index on the same item.
++ */
++class TimelineActionQuestion(title: String, val choices: List<Pair<String, String?>>) :
++    TimelineActionResult(success = false, icon = TimelineIcon.GenericQuestion, title = title) {
++    override fun toPebblePacket(itemId: Uuid): TimelineAction = TimelineAction.ActionQuestion(
++        itemId,
++        listOf(TimelineAttributeFactory.createTextAttribute(TimelineAttribute.Title, title)),
++        choices.mapIndexed { i, (choice, subtitle) ->
++            TimelineItem.Action(
++                (FIRST_ID + i).toUByte(),
++                TimelineItem.Action.Type.Generic,
++                listOfNotNull(
++                    TimelineAttributeFactory.createTextAttribute(TimelineAttribute.Title, choice),
++                    subtitle?.let { TimelineAttributeFactory.subtitle(it) },
++                ),
++            )
++        },
++    )
++
++    companion object {
++        /** Above the ids of an item's own actions. */
++        const val FIRST_ID = 200
++    }
++}
+diff --git a/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/calendar/CalendarChangeTest.kt b/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/calendar/CalendarChangeTest.kt
+index 56df03b11..944349a23 100644
+--- a/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/calendar/CalendarChangeTest.kt
++++ b/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/calendar/CalendarChangeTest.kt
+@@ -1,104 +1,281 @@
+ package io.rebble.libpebblecommon.calendar
+ 
+ import io.rebble.libpebblecommon.database.entity.CalendarEntity
++import io.rebble.libpebblecommon.database.entity.TimelinePin
+ import io.rebble.libpebblecommon.packets.blobdb.TimelineAttribute
+ import io.rebble.libpebblecommon.packets.blobdb.TimelineItem
++import io.rebble.libpebblecommon.services.blobdb.TimelineActionQuestion
++import io.rebble.libpebblecommon.services.blobdb.TimelineActionResult
+ import kotlinx.datetime.TimeZone
+ import kotlin.test.Test
++import kotlin.test.assertContentEquals
+ import kotlin.test.assertEquals
+ import kotlin.test.assertFalse
++import kotlin.test.assertIs
+ import kotlin.test.assertNull
+ import kotlin.test.assertTrue
++import kotlin.time.Duration.Companion.days
+ import kotlin.time.Duration.Companion.hours
+-import kotlin.time.Duration.Companion.seconds
++import kotlin.time.Duration.Companion.minutes
+ import kotlin.time.Instant
+-import kotlin.time.TestTimeSource
+ import kotlin.uuid.Uuid
+ 
+ class CalendarChangeTest {
+-    private val time = TestTimeSource()
+-    private val press = SecondPress(time)
+-    private val pin = Uuid.random()
++    private val berlin = TimeZone.of("Europe/Berlin")
+ 
+-    @Test
+-    fun secondPressConfirmsOnce() {
+-        assertFalse(press.isSecond(pin))
+-        time += 10.seconds
+-        assertTrue(press.isSecond(pin))
+-        assertFalse(press.isSecond(pin))
+-    }
+-
+-    @Test
+-    fun latePressAsksAgain() {
+-        assertFalse(press.isSecond(pin))
+-        time += 31.seconds
+-        assertFalse(press.isSecond(pin))
+-        assertTrue(press.isSecond(pin))
++    private class Store : CalendarEventStore {
++        var recurrence: CalendarRecurrence? = null
++        var reminders = listOf(15)
++        val edits = mutableListOf<Pair<Instant?, CalendarEdit>>()
++        override fun recurrence(eventId: Long) = recurrence
++        override fun reminders(eventId: Long) = reminders
++        override fun edit(eventId: Long, occurrence: Instant?, edit: CalendarEdit): Boolean {
++            assertEquals(3L, eventId)
++            return edits.add(occurrence to edit)
++        }
+     }
+ 
+-    @Test
+-    fun anotherPinAsksAgain() {
+-        assertFalse(press.isSecond(pin))
+-        assertFalse(press.isSecond(Uuid.random()))
+-        assertFalse(press.isSecond(pin))
+-    }
++    private val store = Store()
++    private val editor = CalendarEditor(store) { berlin }
++    private val start = Instant.parse("2027-01-04T10:00:00Z")
+ 
+-    private fun actions(canModify: Boolean, supportsActions: Boolean = true, attendees: List<EventAttendee> = emptyList()): List<String?> {
+-        val start = Instant.parse("2027-01-04T10:00:00Z")
++    private fun pin(
++        canModify: Boolean = true,
++        supportsActions: Boolean = true,
++        attendees: List<EventAttendee> = emptyList(),
++        allDay: Boolean = false,
++    ): TimelinePin {
++        val startTime = if (allDay) Instant.parse("2027-01-04T00:00:00Z") else start
+         val event = CalendarEvent(
+             id = "1", calendarId = "2", title = "Dentist", description = "", location = null,
+-            startTime = start, endTime = start + 1.hours, allDay = false, attendees = attendees,
+-            recurs = false, reminders = emptyList(), availability = CalendarEvent.Availability.Busy,
++            startTime = startTime, endTime = startTime + if (allDay) 2.days else 1.hours, allDay = allDay,
++            attendees = attendees, recurs = false, reminders = emptyList(),
++            availability = CalendarEvent.Availability.Busy,
+             status = CalendarEvent.Status.Confirmed, baseEventId = "3", canModify = canModify,
+         )
+         val calendar = CalendarEntity(
+             platformId = "2", name = "Home", ownerName = "me", ownerId = "me", color = 0,
+             enabled = true, syncEvents = true, visible = true,
+         )
+-        return event.toTimelinePin(calendar, supportsActions).content.actions.map { it.internalType }
++        return event.toTimelinePin(calendar, supportsActions)
++    }
++
++    private fun TimelinePin.types() = content.actions.map { it.internalType }
++
++    private fun TimelinePin.invoke(type: String, vararg attributes: TimelineItem.Attribute): TimelineActionResult {
++        val startTime = if (TimelineItem.Flag.IS_ALL_DAY in content.flags) Instant.parse("2027-01-04T00:00:00Z") else start
++        return editor.start(this, 3, startTime, content.actions.first { it.internalType == type }, attributes.toList())
++    }
++
++    private fun TimelinePin.choose(result: TimelineActionResult, title: String): TimelineActionResult {
++        val index = assertIs<TimelineActionQuestion>(result).choices.indexOfFirst { it.first == title }
++        assertTrue(index >= 0, "no $title in ${result.choices}")
++        return editor.choose(itemId, (TimelineActionQuestion.FIRST_ID + index).toUByte())
++    }
++
++    private fun time(text: String): TimelineItem.Attribute {
++        val seconds = Instant.parse(text).epochSeconds
++        return TimelineItem.Attribute(TimelineAttribute.Timestamp.id, UByteArray(4) { (seconds shr (8 * it)).toUByte() })
+     }
+ 
++    private fun words(text: String) =
++        TimelineItem.Attribute(TimelineAttribute.Title.id, text.encodeToByteArray().toUByteArray())
++
+     @Test
+     fun onlyEventsInWritableCalendarsCanBeChanged() {
+         assertEquals(
+-            listOf<String?>(CalendarPinInternalType.MOVE, CalendarPinInternalType.DELETE),
+-            actions(canModify = true),
++            listOf<String?>(
++                CalendarPinInternalType.MOVE, CalendarPinInternalType.RENAME, CalendarPinInternalType.PLACE,
++                CalendarPinInternalType.REMINDER, CalendarPinInternalType.DELETE,
++            ),
++            pin().types(),
+         )
+-        assertEquals(emptyList(), actions(canModify = false))
+-        assertEquals(emptyList(), actions(canModify = true, supportsActions = false))
++        assertEquals(emptyList(), pin(canModify = false).types())
++        assertEquals(emptyList(), pin(supportsActions = false).types())
+     }
+ 
+     @Test
+-    fun othersEventsCannotBeMoved() {
++    fun othersEventsCannotBeMovedOrRenamed() {
+         fun me(isOrganizer: Boolean) = listOf(
+             EventAttendee(
+                 name = "Me", email = "me", role = null, isOrganizer = isOrganizer,
+                 isCurrentUser = true, attendanceStatus = EventAttendee.AttendanceStatus.Accepted,
+             ),
+         )
+-        val mine = actions(canModify = true, attendees = me(isOrganizer = true))
+-        val theirs = actions(canModify = true, attendees = me(isOrganizer = false))
+-        assertTrue(CalendarPinInternalType.MOVE in mine)
+-        assertFalse(CalendarPinInternalType.MOVE in theirs)
++        val mine = pin(attendees = me(isOrganizer = true)).types()
++        val theirs = pin(attendees = me(isOrganizer = false)).types()
++        for (type in listOf(CalendarPinInternalType.MOVE, CalendarPinInternalType.RENAME, CalendarPinInternalType.PLACE)) {
++            assertTrue(type in mine)
++            assertFalse(type in theirs)
++        }
++        assertTrue(CalendarPinInternalType.REMINDER in theirs)
+         assertTrue(CalendarPinInternalType.DELETE in theirs)
+     }
+ 
+     @Test
+-    fun readsThePickedStart() {
+-        val picked = Instant.parse("2027-01-05T13:30:00Z")
+-        val seconds = picked.epochSeconds
+-        val content = UByteArray(4) { (seconds shr (8 * it)).toUByte() }
+-        val attribute = TimelineItem.Attribute(TimelineAttribute.Timestamp.id, content)
+-        assertEquals(picked, listOf(attribute).pickedStart())
+-        assertNull(emptyList<TimelineItem.Attribute>().pickedStart())
++    fun changesStartAndEnd() {
++        val result = pin().invoke(CalendarPinInternalType.MOVE, time("2027-01-04T13:30:00Z"), time("2027-01-04T15:00:00Z"))
++        assertTrue(result.success)
++        assertTrue(result.removesPin)
++        val edit = CalendarEdit.Times(start, Instant.parse("2027-01-04T13:30:00Z"), Instant.parse("2027-01-04T15:00:00Z"), false)
++        assertEquals(listOf<Pair<Instant?, CalendarEdit>>(null to edit), store.edits)
++    }
++
++    @Test
++    fun keepsTheLengthWithoutAnEnd() {
++        pin().invoke(CalendarPinInternalType.MOVE, time("2027-01-05T10:00:00Z"))
++        val moved = start + 1.days
++        assertEquals<CalendarEdit>(CalendarEdit.Times(start, moved, moved + 1.hours, false), store.edits.single().second)
++    }
++
++    @Test
++    fun aChangedEndKeepsThePin() {
++        val result = pin().invoke(CalendarPinInternalType.MOVE, time("2027-01-04T10:00:00Z"), time("2027-01-04T12:00:00Z"))
++        assertTrue(result.success)
++        assertFalse(result.removesPin)
++    }
++
++    @Test
++    fun refusesAnEndBeforeTheStartAndNoChange() {
++        assertFalse(pin().invoke(CalendarPinInternalType.MOVE, time("2027-01-04T10:00:00Z"), time("2027-01-03T12:00:00Z")).success)
++        assertFalse(pin().invoke(CalendarPinInternalType.MOVE, time("2027-01-04T10:00:00Z"), time("2027-01-04T11:00:00Z")).success)
++        assertFalse(pin().invoke(CalendarPinInternalType.MOVE).success)
++        assertTrue(store.edits.isEmpty())
++    }
++
++    @Test
++    fun allDayEventsAreInUtcAndEndOnTheNextDay() {
++        // Midnight of the 5th and the 8th in Berlin
++        pin(allDay = true).invoke(CalendarPinInternalType.MOVE, time("2027-01-04T23:00:00Z"), time("2027-01-07T23:00:00Z"))
++        val first = Instant.parse("2027-01-05T00:00:00Z")
++        val old = Instant.parse("2027-01-04T00:00:00Z")
++        assertEquals<CalendarEdit>(CalendarEdit.Times(old, first, first + 4.days, true), store.edits.single().second)
++        store.edits.clear()
++        // Two days long, as before
++        pin(allDay = true).invoke(CalendarPinInternalType.MOVE, time("2027-01-04T23:00:00Z"))
++        assertEquals<CalendarEdit>(CalendarEdit.Times(old, first, first + 2.days, true), store.edits.single().second)
++    }
++
++    @Test
++    fun takesDictatedTitlesAndPlaces() {
++        pin().invoke(CalendarPinInternalType.RENAME, words("Zahnärztin."))
++        pin().invoke(CalendarPinInternalType.PLACE, words("Main Street 3"))
++        assertEquals(listOf(CalendarEdit.Title("Zahnärztin"), CalendarEdit.Place("Main Street 3")), store.edits.map { it.second })
++        assertFalse(pin().invoke(CalendarPinInternalType.RENAME, words(" ")).success)
++        assertFalse(pin().invoke(CalendarPinInternalType.RENAME).success)
++    }
++
++    @Test
++    fun asksForTheReminder() {
++        val pin = pin()
++        val question = pin.invoke(CalendarPinInternalType.REMINDER)
++        assertEquals("Now", assertIs<TimelineActionQuestion>(question).choices.single { it.second != null }.second)
++        assertTrue(pin.choose(question, "1 hour before").success)
++        assertEquals<CalendarEdit>(CalendarEdit.Reminder(60), store.edits.single().second)
++        assertTrue(pin.choose(pin.invoke(CalendarPinInternalType.REMINDER), "Never").success)
++        assertEquals<CalendarEdit>(CalendarEdit.Reminder(null), store.edits.last().second)
++    }
++
++    @Test
++    fun asksBeforeDeleting() {
++        val pin = pin()
++        assertFalse(pin.choose(pin.invoke(CalendarPinInternalType.DELETE), "Keep").removesPin)
++        assertTrue(store.edits.isEmpty())
++        val result = pin.choose(pin.invoke(CalendarPinInternalType.DELETE), "Delete")
++        assertTrue(result.success && result.removesPin)
++        assertEquals(listOf<Pair<Instant?, CalendarEdit>>(null to CalendarEdit.Delete), store.edits)
++    }
++
++    @Test
++    fun asksWhichOfARepeatingEvent() {
++        store.recurrence = CalendarRecurrence("FREQ=WEEKLY;BYDAY=MO", berlin)
++        val pin = pin()
++        pin.choose(pin.invoke(CalendarPinInternalType.RENAME, words("A")), "Only this one")
++        pin.choose(pin.invoke(CalendarPinInternalType.RENAME, words("B")), "All of them")
++        pin.choose(pin.choose(pin.invoke(CalendarPinInternalType.REMINDER), "At the start"), "Only this one")
++        assertEquals(
++            listOf<Pair<Instant?, CalendarEdit>>(
++                start to CalendarEdit.Title("A"), null to CalendarEdit.Title("B"), start to CalendarEdit.Reminder(0),
++            ),
++            store.edits,
++        )
++    }
++
++    @Test
++    fun movesAllOnlyIfTheRuleCanFollow() {
++        fun titles(rule: String): List<String> {
++            store.recurrence = CalendarRecurrence(rule, berlin)
++            val result = pin().invoke(CalendarPinInternalType.MOVE, time("2027-01-05T10:00:00Z"))
++            return assertIs<TimelineActionQuestion>(result).choices.map { it.first }
++        }
++        assertEquals(listOf("Only this one", "All of them"), titles("FREQ=WEEKLY;BYDAY=MO"))
++        assertEquals(listOf("Only this one"), titles("FREQ=WEEKLY;BYDAY=MO,TH"))
++    }
++
++    @Test
++    fun anAnswerCountsOnceAndForItsEvent() {
++        val pin = pin()
++        val first = TimelineActionQuestion.FIRST_ID.toUByte()
++        pin.invoke(CalendarPinInternalType.DELETE)
++        assertFalse(editor.choose(Uuid.random(), first).success)
++        assertFalse(editor.choose(pin.itemId, first).success)
++        pin.invoke(CalendarPinInternalType.DELETE)
++        assertTrue(editor.choose(pin.itemId, first).success)
++        assertFalse(editor.choose(pin.itemId, first).success)
++        assertEquals(1, store.edits.size)
++    }
++
++    private fun shift(from: String, to: String) = WallClockShift.between(Instant.parse(from), Instant.parse(to), berlin)
++
++    @Test
++    fun shiftsRules() {
++        val nextDay = shift("2027-01-04T10:00:00Z", "2027-01-05T11:00:00Z")
++        val later = shift("2027-01-04T10:00:00Z", "2027-01-04T12:30:00Z")
++        assertEquals("FREQ=WEEKLY;BYDAY=TU", shiftRecurrenceRule("FREQ=WEEKLY;BYDAY=MO", nextDay))
++        assertEquals("FREQ=WEEKLY;BYDAY=MO", shiftRecurrenceRule("FREQ=WEEKLY;BYDAY=SU", nextDay))
++        assertEquals("FREQ=WEEKLY;INTERVAL=2;COUNT=5", shiftRecurrenceRule("FREQ=WEEKLY;INTERVAL=2;COUNT=5", nextDay))
++        assertEquals("FREQ=DAILY;UNTIL=20270201", shiftRecurrenceRule("FREQ=DAILY;UNTIL=20270131", nextDay))
++        assertEquals("FREQ=DAILY;UNTIL=20270131T233000Z", shiftRecurrenceRule("FREQ=DAILY;UNTIL=20270131T210000Z", later))
++        assertEquals("FREQ=MONTHLY;BYDAY=1MO", shiftRecurrenceRule("FREQ=MONTHLY;BYDAY=1MO", later))
++        assertNull(shiftRecurrenceRule("FREQ=MONTHLY;BYDAY=1MO", nextDay))
++        assertNull(shiftRecurrenceRule("FREQ=MONTHLY;BYMONTHDAY=4", nextDay))
++    }
++
++    @Test
++    fun shiftsDatesInLists() {
++        val later = shift("2027-01-04T10:00:00Z", "2027-01-05T10:30:00Z")
++        assertEquals(
++            "Europe/Berlin;20270112T113000,20270202T003000Z",
++            "Europe/Berlin;20270111T110000,20270201T000000Z".shiftDates(later),
++        )
++    }
++
++    @Test
++    fun shiftsByTheClockOnTheWall() {
++        // To the other side of the change to daylight saving time on 28 March: noon stays noon
++        val shift = shift("2027-03-27T11:00:00Z", "2027-03-28T10:00:00Z")
++        assertEquals(Instant.parse("2027-01-05T11:00:00Z"), shift.applyTo(Instant.parse("2027-01-04T11:00:00Z"), berlin))
++        assertEquals(1, shift.days)
++    }
++
++    @Test
++    fun questionOnTheWire() {
++        val item = Uuid.parse("00112233-4455-6677-8899-aabbccddeeff")
++        val packet = TimelineActionQuestion("Q", listOf("A" to null, "B" to "b")).toPebblePacket(item)
++        val expected = ubyteArrayOf(0x12u) + item.toByteArray().toUByteArray() + ubyteArrayOf(
++            0x10u, 1u, 2u,
++            1u, 1u, 0u, 'Q'.code.toUByte(),
++            200u, 2u, 1u, 1u, 1u, 0u, 'A'.code.toUByte(),
++            201u, 2u, 2u, 1u, 1u, 0u, 'B'.code.toUByte(), 2u, 1u, 0u, 'b'.code.toUByte(),
++        )
++        // After the size and the endpoint
++        assertContentEquals(expected, packet.serialize().drop(4).toUByteArray())
+     }
+ 
+     @Test
+-    fun allDayEventsStartAtMidnightUtcOfTheLocalDate() {
+-        val berlin = TimeZone.of("Europe/Berlin")
+-        // Midnight of the 5th in Berlin, still the 4th in UTC
+-        val picked = Instant.parse("2027-01-04T23:00:00Z")
+-        assertEquals(Instant.parse("2027-01-05T00:00:00Z"), picked.asEventStart(true, berlin))
+-        assertEquals(picked, picked.asEventStart(false, berlin))
++    fun tellsTheWatchTheLastDay() {
++        fun end(pin: TimelinePin) = pin.content.actions.first().attributes.map { it.asAttribute() }.pickedTimes().single()
++        assertEquals(start + 60.minutes, end(pin()))
++        assertEquals(Instant.parse("2027-01-05T00:00:00Z"), end(pin(allDay = true)))
+     }
+ }
+diff --git a/libpebble3/src/iosMain/kotlin/io/rebble/libpebblecommon/calendar/IosCalendarActionHandler.kt b/libpebble3/src/iosMain/kotlin/io/rebble/libpebblecommon/calendar/IosCalendarActionHandler.kt
+index b51d6c6a6..cb912f30f 100644
+--- a/libpebble3/src/iosMain/kotlin/io/rebble/libpebblecommon/calendar/IosCalendarActionHandler.kt
++++ b/libpebble3/src/iosMain/kotlin/io/rebble/libpebblecommon/calendar/IosCalendarActionHandler.kt
+@@ -21,10 +21,14 @@ class IosCalendarActionHandler : PlatformCalendarActionHandler {
+         attributes: List<TimelineItem.Attribute>,
+     ): TimelineActionResult {
+         logger.w { "Unsupported action: $action" }
+-        return TimelineActionResult(
+-            success = false,
+-            icon = TimelineIcon.ResultFailed,
+-            title = "Unsupported"
+-        )
++        return unsupported()
+     }
++
++    override suspend fun choose(pin: TimelinePin, actionId: UByte): TimelineActionResult = unsupported()
++
++    private fun unsupported() = TimelineActionResult(
++        success = false,
++        icon = TimelineIcon.ResultFailed,
++        title = "Unsupported"
++    )
+ }
+-- 
+2.98.0
+

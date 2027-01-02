@@ -1,0 +1,492 @@
+From 394f5e55fb265f88caf64f51c086550ff5f9d1a7 Mon Sep 17 00:00:00 2001
+From: consnop <consnop@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 13:33:04 +0100
+Subject: [PATCH 16/16] Add a watch app for new calendar events
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../gravel/events/NewEventRemoteTest.kt       | 141 ++++++++++++
+ .../gravel/events/NewEventModule.kt           |  10 +
+ .../gravel/events/NewEventRemote.kt           | 201 ++++++++++++++++++
+ .../gravel/events/PhoneCalendarStore.kt       |  75 +++++++
+ .../coredevices/coreapp/MainApplication.kt    |   2 +
+ 5 files changed, 429 insertions(+)
+ create mode 100644 composeApp/src/androidHostTest/kotlin/com/anopticlabs/gravel/events/NewEventRemoteTest.kt
+ create mode 100644 composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/events/NewEventModule.kt
+ create mode 100644 composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/events/NewEventRemote.kt
+ create mode 100644 composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/events/PhoneCalendarStore.kt
+
+diff --git a/composeApp/src/androidHostTest/kotlin/com/anopticlabs/gravel/events/NewEventRemoteTest.kt b/composeApp/src/androidHostTest/kotlin/com/anopticlabs/gravel/events/NewEventRemoteTest.kt
+new file mode 100644
+index 000000000..a4a077029
+--- /dev/null
++++ b/composeApp/src/androidHostTest/kotlin/com/anopticlabs/gravel/events/NewEventRemoteTest.kt
+@@ -0,0 +1,141 @@
++package com.anopticlabs.gravel.events
++
++import com.anopticlabs.gravel.watchapp.NativeWatchAppLink
++import io.rebble.libpebblecommon.services.appmessage.AppMessageDictionary
++import java.time.Instant
++import java.time.LocalDate
++import java.time.ZoneId
++import kotlin.test.Test
++import kotlin.test.assertEquals
++import kotlin.test.assertNull
++import kotlin.test.assertTrue
++import kotlinx.coroutines.channels.Channel
++import kotlinx.coroutines.flow.receiveAsFlow
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.test.StandardTestDispatcher
++import kotlinx.coroutines.test.TestScope
++import kotlinx.coroutines.test.runCurrent
++import kotlinx.coroutines.test.runTest
++
++class NewEventRemoteTest {
++    private val berlin = ZoneId.of("Europe/Berlin")
++
++    private fun event(vararg changes: Pair<Int, Any>): AppMessageDictionary = mapOf<Int, Any>(
++        NewEventKeys.REQUEST to 77,
++        NewEventKeys.TITLE to "Dentist",
++        NewEventKeys.PLACE to "",
++        NewEventKeys.FIRST_DAY to day("2027-01-04"),
++        NewEventKeys.LAST_DAY to day("2027-01-04"),
++        NewEventKeys.START to 14 * 60,
++        NewEventKeys.END to 15 * 60 + 30,
++        NewEventKeys.ALL_DAY to 0,
++        NewEventKeys.REMINDER to 15,
++        NewEventKeys.REPEAT to 0,
++        NewEventKeys.UNTIL to 0,
++        NewEventKeys.CALENDAR to 4,
++    ) + changes
++
++    private fun day(date: String) = LocalDate.parse(date).toEpochDay().toInt()
++    private fun millis(time: String) = Instant.parse(time).toEpochMilli()
++    private fun read(vararg changes: Pair<Int, Any>) = readEvent(event(*changes), berlin)
++
++    private class FakeStore : EventStore {
++        var error: NewEventError? = null
++        var calendars = listOf(EventCalendar(4, "Home"), EventCalendar(7, "University"))
++        val events = mutableListOf<EventToAdd>()
++        override fun calendars(): List<EventCalendar> = error?.let { throw NewEventException(it) } ?: calendars
++        override fun add(event: EventToAdd) {
++            error?.let { throw NewEventException(it) }
++            events += event
++        }
++    }
++
++    private class FakeLink : NativeWatchAppLink {
++        val fromWatch = Channel<AppMessageDictionary>(Channel.UNLIMITED)
++        val sent = mutableListOf<AppMessageDictionary>()
++        override val inbound = fromWatch.receiveAsFlow()
++        override suspend fun send(data: AppMessageDictionary): Boolean = sent.add(data)
++    }
++
++    private val store = FakeStore()
++    private val link = FakeLink()
++
++    private fun TestScope.start() {
++        val remote = NewEventRemote(store, { berlin }, StandardTestDispatcher(testScheduler))
++        backgroundScope.launch { remote.run(link) }
++        runCurrent()
++    }
++
++    private fun TestScope.watch(data: AppMessageDictionary): AppMessageDictionary {
++        link.fromWatch.trySend(data)
++        runCurrent()
++        return link.sent.last()
++    }
++
++    @Test
++    fun readsATimedEvent() {
++        val event = read()
++        assertEquals(millis("2027-01-04T13:00:00Z"), event.start)
++        assertEquals(millis("2027-01-04T14:30:00Z"), event.end)
++        assertEquals("Europe/Berlin", event.timeZone)
++        assertEquals(15, event.reminder)
++        assertEquals(4L, event.calendarId)
++        assertNull(event.rule)
++        assertNull(read(NewEventKeys.REMINDER to -1).reminder)
++        assertNull(read(NewEventKeys.CALENDAR to 0).calendarId)
++    }
++
++    @Test
++    fun anAllDayEventEndsAfterItsLastDay() {
++        val event = read(NewEventKeys.ALL_DAY to 1, NewEventKeys.LAST_DAY to day("2027-01-06"))
++        assertEquals(millis("2027-01-04T00:00:00Z"), event.start)
++        assertEquals(millis("2027-01-07T00:00:00Z"), event.end)
++        assertEquals("UTC", event.timeZone)
++    }
++
++    @Test
++    fun repeatsUntilADay() {
++        assertEquals("FREQ=WEEKLY", read(NewEventKeys.REPEAT to 3).rule)
++        val until = NewEventKeys.UNTIL to day("2027-07-01")
++        assertEquals("FREQ=MONTHLY;UNTIL=20270701T215959Z", read(NewEventKeys.REPEAT to 5, until).rule)
++        assertEquals("FREQ=DAILY;UNTIL=20270701", read(NewEventKeys.REPEAT to 1, until, NewEventKeys.ALL_DAY to 1).rule)
++    }
++
++    @Test
++    fun sendsTheCalendars() = runTest {
++        start()
++        assertEquals(mapOf<Int, Any>(NewEventKeys.CALENDARS to "4\tHome\n7\tUniversity\n"), watch(mapOf(NewEventKeys.HELLO to 1)))
++        store.calendars = emptyList()
++        assertEquals(mapOf<Int, Any>(NewEventKeys.ERROR to 2), watch(mapOf(NewEventKeys.HELLO to 1)))
++    }
++
++    @Test
++    fun aRepeatedMessageAddsNoSecondEvent() = runTest {
++        start()
++        val saved = mapOf<Int, Any>(NewEventKeys.REQUEST to 77, NewEventKeys.SAVED to 1)
++        assertEquals(saved, watch(event()))
++        assertEquals(saved, watch(event()))
++        assertEquals(1, store.events.size)
++        watch(event(NewEventKeys.REQUEST to 78))
++        assertEquals(2, store.events.size)
++    }
++
++    @Test
++    fun tellsWhyAnEventWasNotSavedAndTakesItAgain() = runTest {
++        start()
++        store.error = NewEventError.NO_PERMISSION
++        assertEquals(mapOf<Int, Any>(NewEventKeys.REQUEST to 77, NewEventKeys.ERROR to 1), watch(event()))
++        store.error = null
++        assertEquals(3, watch(event(NewEventKeys.END to 60))[NewEventKeys.ERROR])
++        assertEquals(1, watch(event())[NewEventKeys.SAVED])
++        assertEquals("Dentist", store.events.single().title)
++    }
++
++    @Test
++    fun longCalendarNamesFit() {
++        val lines = calendarLines(List(40) { EventCalendar(it.toLong(), "Ä\n\t".repeat(30)) })
++        assertTrue(lines.encodeToByteArray().size <= 900)
++        assertTrue(lines.lines().filter { it.isNotEmpty() }.all { it.substringAfter('\t').encodeToByteArray().size <= 31 })
++        assertTrue('\uFFFD' !in lines)
++    }
++}
+diff --git a/composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/events/NewEventModule.kt b/composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/events/NewEventModule.kt
+new file mode 100644
+index 000000000..0e90f2143
+--- /dev/null
++++ b/composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/events/NewEventModule.kt
+@@ -0,0 +1,10 @@
++package com.anopticlabs.gravel.events
++
++import com.anopticlabs.gravel.watchapp.NativeWatchApp
++import org.koin.android.ext.koin.androidContext
++import org.koin.dsl.bind
++import org.koin.dsl.module
++
++val newEventModule = module {
++    single { NewEventRemote(PhoneCalendarStore(androidContext().contentResolver)) } bind NativeWatchApp::class
++}
+diff --git a/composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/events/NewEventRemote.kt b/composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/events/NewEventRemote.kt
+new file mode 100644
+index 000000000..26d9af42b
+--- /dev/null
++++ b/composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/events/NewEventRemote.kt
+@@ -0,0 +1,201 @@
++package com.anopticlabs.gravel.events
++
++import co.touchlab.kermit.Logger
++import com.anopticlabs.gravel.camera.asWatchInt
++import com.anopticlabs.gravel.watchapp.NativeWatchApp
++import com.anopticlabs.gravel.watchapp.NativeWatchAppLink
++import io.rebble.libpebblecommon.services.appmessage.AppMessageDictionary
++import java.time.LocalDate
++import java.time.LocalTime
++import java.time.ZoneId
++import java.time.ZoneOffset
++import java.time.format.DateTimeFormatter
++import kotlin.time.Duration.Companion.milliseconds
++import kotlin.uuid.Uuid
++import kotlinx.coroutines.CoroutineDispatcher
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.withContext
++
++// The contract with the "New event" watch app (apps/newevent in the consnop pebble workspace): its
++// UUID, message keys (package.json), Repeat (phone.h) and error codes (phone.c).
++val NEW_EVENT_UUID: Uuid = Uuid.parse("018205ec-10f8-49d7-9b22-f7b5cf06cc7d")
++
++internal object NewEventKeys {
++    /** Watch: it has started, and wants to know the calendars. */
++    const val HELLO = 1
++    /** Phone: the calendars, each a line with its id, a tab and its name. */
++    const val CALENDARS = 2
++    const val ERROR = 3
++    /** Watch: which event this is, to tell a repeated message from another event. Phone: which one it answers. */
++    const val REQUEST = 4
++    const val TITLE = 5
++    const val PLACE = 6
++    /** Days count from 1970-01-01, times in minutes from midnight, all by the clock on the wall. */
++    const val FIRST_DAY = 7
++    const val START = 8
++    const val LAST_DAY = 9
++    const val END = 10
++    const val ALL_DAY = 11
++    /** Minutes before the start, or -1. */
++    const val REMINDER = 12
++    const val REPEAT = 13
++    /** The last day a repeating event may begin on, or 0. */
++    const val UNTIL = 14
++    const val CALENDAR = 15
++    const val SAVED = 16
++}
++
++enum class NewEventError(val code: Int) {
++    UNKNOWN(0),
++    NO_PERMISSION(1),
++    NO_CALENDAR(2),
++    ENDS_BEFORE_START(3),
++}
++
++class NewEventException(val error: NewEventError, cause: Throwable? = null) : Exception(error.name, cause)
++
++data class EventCalendar(val id: Long, val name: String)
++
++/** What the calendar gets. Times are in milliseconds; those of an all-day event are midnights UTC. */
++data class EventToAdd(
++    /** Null for the first of [EventStore.calendars]. */
++    val calendarId: Long?,
++    val title: String,
++    val place: String,
++    val start: Long,
++    val end: Long,
++    val allDay: Boolean,
++    val timeZone: String,
++    val reminder: Int?,
++    val rule: String?,
++)
++
++/** The phone's calendars. Every call may block; they fail with [NewEventException]. */
++interface EventStore {
++    /** Those that take new events, the best default first. */
++    fun calendars(): List<EventCalendar>
++    fun add(event: EventToAdd)
++}
++
++private val RULES = listOf(
++    null, "FREQ=DAILY", "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR", "FREQ=WEEKLY", "FREQ=WEEKLY;INTERVAL=2", "FREQ=MONTHLY", "FREQ=YEARLY",
++)
++
++internal fun readEvent(data: AppMessageDictionary, zone: ZoneId): EventToAdd {
++    fun int(key: Int): Long = data[key].asWatchInt() ?: 0L
++    fun text(key: Int): String = (data[key] as? String).orEmpty().trimEnd('\uFFFD').trim()
++    val allDay = int(NewEventKeys.ALL_DAY) != 0L
++    val firstDay = LocalDate.ofEpochDay(int(NewEventKeys.FIRST_DAY))
++    val lastDay = LocalDate.ofEpochDay(int(NewEventKeys.LAST_DAY))
++    fun moment(day: LocalDate, minute: Long): Long =
++        day.atTime(LocalTime.ofSecondOfDay(minute * 60)).atZone(zone).toInstant().toEpochMilli()
++    fun midnightUtc(day: LocalDate): Long = day.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
++    val start = if (allDay) midnightUtc(firstDay) else moment(firstDay, int(NewEventKeys.START))
++    val end = if (allDay) midnightUtc(lastDay.plusDays(1)) else moment(lastDay, int(NewEventKeys.END))
++    if (end < start || (allDay && end == start)) throw NewEventException(NewEventError.ENDS_BEFORE_START)
++    val until = int(NewEventKeys.UNTIL).takeIf { it != 0L }?.let { LocalDate.ofEpochDay(it) }?.let { day ->
++        if (allDay) {
++            day.format(DateTimeFormatter.BASIC_ISO_DATE)
++        } else {
++            day.atTime(LocalTime.of(23, 59, 59)).atZone(zone).withZoneSameInstant(ZoneOffset.UTC)
++                .format(DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'"))
++        }
++    }
++    val rule = RULES.getOrNull(int(NewEventKeys.REPEAT).toInt())
++    return EventToAdd(
++        calendarId = int(NewEventKeys.CALENDAR).takeIf { it != 0L },
++        title = text(NewEventKeys.TITLE),
++        place = text(NewEventKeys.PLACE),
++        start = start,
++        end = end,
++        allDay = allDay,
++        timeZone = if (allDay) "UTC" else zone.id,
++        reminder = int(NewEventKeys.REMINDER).toInt().takeIf { it >= 0 },
++        rule = rule?.let { if (until == null) it else "$it;UNTIL=$until" },
++    )
++}
++
++/** The calendars as the watch wants them, as many as fit into its inbox. */
++internal fun calendarLines(calendars: List<EventCalendar>): String {
++    val lines = StringBuilder()
++    var size = 0
++    for (calendar in calendars.take(MAX_CALENDARS)) {
++        // The watch keeps 31 bytes of a name, and must not cut a character in two
++        var name = calendar.name.replace(Regex("\\s+"), " ").trim()
++        while (name.encodeToByteArray().size > MAX_NAME) {
++            name = name.dropLast(if (name.length > 1 && name[name.length - 2].isHighSurrogate()) 2 else 1)
++        }
++        val line = "${calendar.id}\t$name\n"
++        size += line.encodeToByteArray().size
++        if (size > MAX_LINES) break
++        lines.append(line)
++    }
++    return lines.toString()
++}
++
++private const val MAX_CALENDARS = 20
++private const val MAX_NAME = 31
++private const val MAX_LINES = 900
++
++/** The "New event" watch app, run by Gravel itself: it adds events to a calendar in [store]. */
++class NewEventRemote(
++    private val store: EventStore,
++    private val zone: () -> ZoneId = { ZoneId.systemDefault() },
++    private val io: CoroutineDispatcher = Dispatchers.IO,
++) : NativeWatchApp {
++    override val appUuid: Uuid = NEW_EVENT_UUID
++
++    // The watch sends an event again if the answer got lost, maybe with the connection: so this outlives a session
++    private val added = object : LinkedHashMap<Long, Unit>() {
++        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, Unit>) = size > 20
++    }
++
++    override suspend fun run(link: NativeWatchAppLink) {
++        link.inbound.collect { data ->
++            val answer: AppMessageDictionary = if (NewEventKeys.REQUEST in data) {
++                val request = data[NewEventKeys.REQUEST].asWatchInt() ?: 0L
++                mapOf(NewEventKeys.REQUEST to request.toInt()) + attempt {
++                    if (request !in added) {
++                        store.add(readEvent(data, zone()))
++                        added[request] = Unit
++                    }
++                    NewEventKeys.SAVED to 1
++                }
++            } else {
++                mapOf(
++                    attempt {
++                        val calendars = store.calendars().ifEmpty { throw NewEventException(NewEventError.NO_CALENDAR) }
++                        NewEventKeys.CALENDARS to calendarLines(calendars)
++                    },
++                )
++            }
++            send(link, answer)
++        }
++    }
++
++    private suspend fun attempt(block: () -> Pair<Int, Any>): Pair<Int, Any> = withContext(io) {
++        try {
++            block()
++        } catch (e: NewEventException) {
++            logger.w(e) { "the watch's event" }
++            NewEventKeys.ERROR to e.error.code
++        } catch (e: RuntimeException) {
++            logger.w(e) { "the watch's event" }
++            NewEventKeys.ERROR to NewEventError.UNKNOWN.code
++        }
++    }
++
++    /** Again if the watch refuses it: it does while the app is starting. */
++    private suspend fun send(link: NativeWatchAppLink, data: AppMessageDictionary) {
++        repeat(3) { attempt ->
++            if (link.send(data)) return
++            delay(300.milliseconds * (attempt + 1))
++        }
++        logger.w { "the watch doesn't take message ${data.keys}" }
++    }
++
++    private companion object {
++        val logger = Logger.withTag("NewEventRemote")
++    }
++}
+diff --git a/composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/events/PhoneCalendarStore.kt b/composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/events/PhoneCalendarStore.kt
+new file mode 100644
+index 000000000..8d4344dfe
+--- /dev/null
++++ b/composeApp/src/androidMain/kotlin/com/anopticlabs/gravel/events/PhoneCalendarStore.kt
+@@ -0,0 +1,75 @@
++package com.anopticlabs.gravel.events
++
++import android.content.ContentProviderOperation
++import android.content.ContentResolver
++import android.content.OperationApplicationException
++import android.os.RemoteException
++import android.provider.CalendarContract
++import android.provider.CalendarContract.Calendars
++import android.provider.CalendarContract.Events
++import android.provider.CalendarContract.Reminders
++
++/** The calendars of Android's calendar provider, which DAVx5 and others sync. */
++class PhoneCalendarStore(private val resolver: ContentResolver) : EventStore {
++    override fun calendars(): List<EventCalendar> = calling {
++        buildList {
++            resolver.query(
++                Calendars.CONTENT_URI,
++                arrayOf(Calendars._ID, Calendars.CALENDAR_DISPLAY_NAME, Calendars.VISIBLE, Calendars.ACCOUNT_TYPE),
++                "${Calendars.CALENDAR_ACCESS_LEVEL} >= ? AND ${Calendars.SYNC_EVENTS} != 0",
++                arrayOf("${Calendars.CAL_ACCESS_CONTRIBUTOR}"),
++                null,
++            )?.use {
++                while (it.moveToNext()) {
++                    // Hidden ones and those only on this phone are unlikely to be meant
++                    val rank = (if (it.getInt(2) == 0) 2 else 0) + if (it.getString(3) == CalendarContract.ACCOUNT_TYPE_LOCAL) 1 else 0
++                    add(rank to EventCalendar(it.getLong(0), it.getString(1).orEmpty()))
++                }
++            }
++        }.sortedWith(compareBy({ it.first }, { it.second.name.lowercase() })).map { it.second }
++    }
++
++    override fun add(event: EventToAdd) {
++        val calendarId = event.calendarId
++            ?: calendars().firstOrNull()?.id
++            ?: throw NewEventException(NewEventError.NO_CALENDAR)
++        val insert = ContentProviderOperation.newInsert(Events.CONTENT_URI)
++            .withValue(Events.CALENDAR_ID, calendarId)
++            .withValue(Events.TITLE, event.title)
++            .withValue(Events.DTSTART, event.start)
++            .withValue(Events.EVENT_TIMEZONE, event.timeZone)
++            .withValue(Events.ALL_DAY, if (event.allDay) 1 else 0)
++        if (event.place.isNotEmpty()) insert.withValue(Events.EVENT_LOCATION, event.place)
++        if (event.rule == null) {
++            insert.withValue(Events.DTEND, event.end)
++        } else {
++            // A repeating event has a duration in place of an end
++            val seconds = (event.end - event.start) / 1000
++            insert.withValue(Events.RRULE, event.rule)
++                .withValue(Events.DURATION, if (event.allDay) "P${seconds / SECONDS_PER_DAY}D" else "P${seconds}S")
++        }
++        val operations = arrayListOf(insert.build())
++        event.reminder?.let {
++            operations += ContentProviderOperation.newInsert(Reminders.CONTENT_URI)
++                .withValueBackReference(Reminders.EVENT_ID, 0)
++                .withValue(Reminders.MINUTES, it)
++                .withValue(Reminders.METHOD, Reminders.METHOD_ALERT)
++                .build()
++        }
++        calling { resolver.applyBatch(CalendarContract.AUTHORITY, operations) }
++    }
++
++    private inline fun <T> calling(block: () -> T): T = try {
++        block()
++    } catch (e: SecurityException) {
++        throw NewEventException(NewEventError.NO_PERMISSION, e)
++    } catch (e: OperationApplicationException) {
++        throw NewEventException(NewEventError.UNKNOWN, e)
++    } catch (e: RemoteException) {
++        throw NewEventException(NewEventError.UNKNOWN, e)
++    }
++
++    private companion object {
++        const val SECONDS_PER_DAY = 24 * 60 * 60
++    }
++}
+diff --git a/composeApp/src/androidMain/kotlin/coredevices/coreapp/MainApplication.kt b/composeApp/src/androidMain/kotlin/coredevices/coreapp/MainApplication.kt
+index 98183959a..e1e52bf74 100644
+--- a/composeApp/src/androidMain/kotlin/coredevices/coreapp/MainApplication.kt
++++ b/composeApp/src/androidMain/kotlin/coredevices/coreapp/MainApplication.kt
+@@ -43,6 +43,7 @@ import com.anopticlabs.gravel.app.ringClientModule
+ import com.anopticlabs.gravel.app.textModelsModule
+ import com.anopticlabs.gravel.network.AndroidUnmeteredWifi
+ import com.anopticlabs.gravel.tasks.TasksTimeline
++import com.anopticlabs.gravel.events.newEventModule
+ import com.anopticlabs.gravel.tasks.tasksRemoteModule
+ import com.anopticlabs.gravel.transcription.adoptUnboundServerToken
+ import com.anopticlabs.gravel.transcription.settleServerOnMobileData
+@@ -132,6 +133,7 @@ class MainApplication : Application(), SingletonImageLoader.Factory, Configurati
+                 notebookWatchAppModule,
+                 cameraRemoteModule,
+                 tasksRemoteModule,
++                newEventModule,
+                 ringClientModule,
+                 textModelsModule,
+             )
+-- 
+2.98.0
+
