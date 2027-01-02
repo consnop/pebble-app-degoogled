@@ -4,6 +4,12 @@
     <!-- Gravel: the camera remote watch app takes photos with the phone's camera. -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+    <!-- Gravel: the tasks watch app shows and changes the tasks in Tasks.org. -->
+    <uses-permission android:name="org.tasks.permission.READ_TASKS" />
+    <uses-permission android:name="org.tasks.permission.WRITE_TASKS" />
+    <queries>
+        <provider android:authorities="org.tasks.api" />
+    </queries>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -121,6 +127,14 @@
             android:launchMode="singleInstance"
             android:taskAffinity="com.anopticlabs.gravel.camera"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize" />
+        <!-- Gravel: asks for access to Tasks.org when the tasks watch app needs it; shows only that dialog. The
+             standard launch mode: starting it again brings the dialog to the front, where singleTask would close it. -->
+        <activity
+            android:name="com.anopticlabs.gravel.tasks.TasksPermissionActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:taskAffinity="com.anopticlabs.gravel.tasks"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
         <activity
             android:name="com.viktormykhailiv.kmp.health.HealthConnectPermissionActivity"
             android:noHistory="true"

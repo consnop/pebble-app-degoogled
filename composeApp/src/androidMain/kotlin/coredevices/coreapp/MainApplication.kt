@@ -42,6 +42,8 @@ import com.anopticlabs.gravel.camera.cameraRemoteModule
 import com.anopticlabs.gravel.app.ringClientModule
 import com.anopticlabs.gravel.app.textModelsModule
 import com.anopticlabs.gravel.network.AndroidUnmeteredWifi
+import com.anopticlabs.gravel.tasks.TasksTimeline
+import com.anopticlabs.gravel.tasks.tasksRemoteModule
 import com.anopticlabs.gravel.transcription.adoptUnboundServerToken
 import com.anopticlabs.gravel.transcription.settleServerOnMobileData
 import com.anopticlabs.gravel.notebook.AppVisibility
@@ -66,6 +68,8 @@ import com.anopticlabs.gravel.llm.LlmEngineClient
 import coredevices.whisper.WhisperEngineClient
 import coredevices.whisper.runningInIsolatedProcess
 import io.rebble.libpebblecommon.connection.AppContext
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import org.koin.android.ext.android.get
@@ -127,6 +131,7 @@ class MainApplication : Application(), SingletonImageLoader.Factory, Configurati
                 notebookTabModule,
                 notebookWatchAppModule,
                 cameraRemoteModule,
+                tasksRemoteModule,
                 ringClientModule,
                 textModelsModule,
             )
@@ -173,6 +178,8 @@ class MainApplication : Application(), SingletonImageLoader.Factory, Configurati
         setupExceptionHandler()
         experimentalDevices.appInit()
         pebbleAppDelegate.init()
+        // Gravel: the tasks watch app's timeline pins.
+        get<TasksTimeline>().start(CoroutineScope(Dispatchers.Default))
         configureStrictMode()
         scheduleBackgroundJob(AppContext(this), coreConfigHolder.config.value)
         commonAppDelegate.init()
